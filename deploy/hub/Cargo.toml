@@ -1,0 +1,37 @@
+# The Mobius hub on its own: accounts, published games, and a room per game being played.
+# Made from the editor's source by deploy/stage.sh --hub (only the files a server needs; no
+# engine, no drawing or sound). The rooms run each game's server scripts (Luau).
+[package]
+name = "mobius-hub"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glam = { version = "0.34.3", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] } #(numbers read back exactly: saving a scene again changes nothing)
+rmp-serde = "1"
+mlua = { version = "0.12", features = ["luau"] }
+rapier3d = "0.36.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+ring = "0.17"
+#game packages are deflated (scenes and meshes are text: 10-25x smaller)
+miniz_oxide = "0.8"
+libloading = "0.8"
+png = "0.18"
+
+# the editor's: what a hub plays games with, and what's never on here (its code is left out)
+[features]
+default = ["roblox", "online", "server"]
+roblox = []
+online = []
+server = []
+sound = []
+editor = []
+python = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

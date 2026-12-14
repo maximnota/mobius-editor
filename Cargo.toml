@@ -1,22 +1,31 @@
 [package]
-name = "wrath-editor"
+name = "mobius-editor"
 version = "0.1.0"
 edition = "2024"
-description = "A scene editor for the Wrath game engine, scripted in Python, Luau or Rust"
+description = "A scene editor for the Mobius game engine, scripted in Python, Luau or Rust"
 
 [features]
-default = ["python", "roblox-import"]
-#Python scripting embeds the Python found at build time (it must be installed to run the editor);
-#build with --no-default-features to leave it out
+default = ["editor", "python"]
+#an exported game is this program with just the parts it uses (src/export picks them):
+#the editor itself, and importing Roblox places
+editor = ["server", "sound", "dep:rbx_binary", "dep:rbx_xml", "dep:rbx_dom_weak", "dep:rbx_reflection", "dep:rbx_reflection_database", "dep:ureq", "dep:zune-jpeg", "dep:draco-core"]
+#--server and --hub-server
+server = ["roblox", "online"]
+#Luau, Roblox's API and player characters (with their physics and local server)
+roblox = []
+#joining a published game's room on its hub
+online = []
+sound = ["mobius-game-engine/sound"]
+#embeds the Python found at build time (it must be installed to run the game or editor)
 python = ["dep:pyo3"]
-#File → Import Roblox Place; exported games leave it out
-roblox-import = ["dep:rbx_binary", "dep:rbx_xml", "dep:rbx_dom_weak", "dep:rbx_reflection", "dep:rbx_reflection_database", "dep:ureq", "dep:zune-jpeg", "dep:draco-core"]
 
 [dependencies]
-wrath-game-engine = { git = "https://github.com/maximnota/wrath-game-engine" }
+mobius-game-engine = { git = "https://github.com/maximnota/mobius-game-engine", default-features = false }
 glam = { version = "0.34.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] } #(numbers read back exactly: saving a scene again changes nothing)
+#what the game server and players send each other (MessagePack: like JSON, smaller)
+rmp-serde = "1"
 fontdue = "0.9.5"
 ttf-parser = "0.25"
 mlua = { version = "0.12", features = ["luau"] }
@@ -33,6 +42,13 @@ png = "0.18"
 ureq = { version = "3", optional = true }
 zune-jpeg = { version = "0.4", optional = true }
 draco-core = { version = "2.5", default-features = false, features = ["decoder"], optional = true }
+#joining a game server over wss:// (TLS); ws:// needs nothing
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+#accounts on a Mobius hub: password hashing and random tokens (rustls already uses it)
+ring = "0.17"
+#game packages are deflated (scenes and meshes are text: 10-25x smaller)
+miniz_oxide = "0.8"
 
 #exported games: as small and fast as it gets (slow to compile, so the editor's own builds don't use it)
 [profile.player]
@@ -55,3 +71,6 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mobius_server)"] }

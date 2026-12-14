@@ -5,9 +5,9 @@ CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 
 # The editor needs engine features (the 2D overlay, mouse position/buttons/wheel, typed text)
 # that are only in the local engine checkout so far. Until they're pushed to GitHub, build
-# against ../wrath-game-engine; delete this once they are.
-[patch."https://github.com/maximnota/wrath-game-engine"]
-wrath-game-engine = { path = "../wrath-game-engine" }
+# against ../mobius-game-engine; delete this once they are.
+[patch."https://github.com/maximnota/mobius-game-engine"]
+mobius-game-engine = { path = "../mobius-game-engine" }
 
 # Web export (Emscripten): SDL2 and WebGL2 from Emscripten, ASYNCIFY so the engine's frame loop can
 # hand control back to the browser each frame, and a file system for the packed project.

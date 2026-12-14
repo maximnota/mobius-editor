@@ -5,17 +5,26 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-use wrath_game_engine::{Engine, Key, MouseButton, Rect};
+use mobius_game_engine::{Engine, Key, MouseButton, Rect};
 
 use crate::scene::{EntityId, Mode, Scene, Shape};
 use crate::ui::{theme, Ui};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
-    View,
+    Select,
     Move,
     Rotate,
     Scale,
+    /// The terrain painter (see `terrain_paint`).
+    Paint,
+}
+
+/// How near the editor's camera sees: closer in only when working on something small that's right
+/// there (see `sync::NEAR`). Zoomed in is not enough: that stays so when the camera flies off, and
+/// then everything far away would flicker.
+fn near(distance: f32, nearest: f32) -> f32 {
+    (distance * 0.05).max(nearest * 0.5).clamp(0.02, crate::sync::NEAR)
 }
 
 /// The editor's own camera (not one in the scene).
@@ -48,14 +57,16 @@ impl EditorCamera {
     }
 
     pub fn apply(&self, engine: &mut Engine, mode: Mode) {
+        engine.camera.position = self.position(mode);
+        let nearest = engine.nearest_object(self.distance * 2.0);
         let cam = &mut engine.camera;
-        cam.position = self.position(mode);
         cam.up = Vec3::Y;
         match mode {
             Mode::ThreeD => {
                 cam.front = self.forward();
                 cam.fov = 60.0;
                 cam.orthographic = None;
+                cam.near = near(self.distance, nearest);
             }
             Mode::TwoD => {
                 cam.front = Vec3::NEG_Z;
@@ -65,12 +76,12 @@ impl EditorCamera {
     }
 
     /// Right-drag looks around (WASD/QE fly while it's held), middle-drag or Alt+right pans,
-    /// Alt+left-drag orbits, the wheel zooms. In 2D any drag but the left one pans.
+    /// Alt+left-drag orbits, the wheel or a pinch zooms. In 2D any drag but the left one pans.
     /// Mouse and keyboard control of the view. `keys`: the view has keyboard focus (it was
     /// clicked last and nothing is being typed), so WASD/arrows move it without a mouse button.
     pub fn control(&mut self, engine: &Engine, mode: Mode, hovering: bool, keys: bool, dt: f32) {
         let delta = engine.mouse_delta();
-        let wheel = if hovering { engine.mouse_wheel().y } else { 0.0 };
+        let nearer = if hovering { (1.0 - engine.mouse_wheel().y * 0.1).max(0.1) / engine.pinch() } else { 1.0 };
         let alt = engine.key_held(Key::LEFT_ALT) || engine.key_held(Key::RIGHT_ALT);
         let right = engine.mouse_held(MouseButton::Right);
         let middle = engine.mouse_held(MouseButton::Middle);
@@ -95,8 +106,8 @@ impl EditorCamera {
                     if engine.key_held(Key::E) { self.size = (self.size * (1.0 - 1.5 * dt)).max(0.5); }
                     if engine.key_held(Key::Q) { self.size = (self.size * (1.0 + 1.5 * dt)).min(500.0); }
                 }
-                if wheel != 0.0 {
-                    self.size = (self.size * (1.0 - wheel * 0.1)).clamp(0.5, 500.0);
+                if nearer != 1.0 {
+                    self.size = (self.size * nearer).clamp(0.5, 500.0);
                 }
             }
             Mode::ThreeD => {
@@ -128,8 +139,8 @@ impl EditorCamera {
                     if engine.key_held(Key::Q) { fly -= Vec3::Y; }
                     self.pivot += fly.normalize_or_zero() * (4.0 + self.distance) * fast * dt;
                 }
-                if wheel != 0.0 {
-                    self.distance = (self.distance * (1.0 - wheel * 0.1)).clamp(0.2, 1000.0);
+                if nearer != 1.0 {
+                    self.distance = (self.distance * nearer).clamp(0.2, 1000.0);
                 }
             }
         }
@@ -177,7 +188,7 @@ fn obj_bounds(path: &Path) -> (Vec3, Vec3) {
 }
 
 /// Where a ray hits a box, as the distance along the ray.
-fn ray_box(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+pub fn ray_box(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     let inv = dir.recip();
     let t1 = (min - origin) * inv;
     let t2 = (max - origin) * inv;
@@ -189,12 +200,14 @@ fn ray_box(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
 /// The entity under a point of the window, nearest first: icons, then shapes.
 /// What's under `point`: an object's mesh, or the icon of a light or camera. Clicking the same
 /// spot again cycles through what's there, so an icon in front of an object doesn't hide it.
-pub fn pick(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<String, (Vec3, Vec3)>, point: Vec2, selected: Option<EntityId>) -> Option<EntityId> {
+///
+/// Terrain is never picked, but it hides what's behind it: `ground` is how far off it is there.
+pub fn pick(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<String, (Vec3, Vec3)>, point: Vec2, selected: Option<EntityId>, ground: Option<f32>) -> Option<EntityId> {
     let mut hits: Vec<EntityId> = Vec::new();
     let (origin, dir) = engine.screen_ray(point);
     let mut meshes: Vec<(f32, EntityId)> = Vec::new();
     for e in &scene.entities {
-        if !scene.active_in_hierarchy(e.id) {
+        if crate::terrain::is_terrain(e) || !scene.active_in_hierarchy(e.id) {
             continue;
         }
         let Some((min, max)) = local_bounds(&e.shape, project, cache) else { continue };
@@ -207,7 +220,11 @@ pub fn pick(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<
         if let Some(t) = ray_box(local_origin, local_dir, min, max) {
             //compare in world space
             let world_hit = scene.world_matrix(e.id).transform_point3(local_origin + local_dir * t);
-            meshes.push(((world_hit - origin).length(), e.id));
+            let distance = (world_hit - origin).length();
+            //(a little past the ground is fine: things lie flat on it, and are sunk into it)
+            if ground.is_none_or(|g| distance < g + 0.5 + g * 0.01) {
+                meshes.push((distance, e.id));
+            }
         }
     }
     meshes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -232,7 +249,7 @@ pub fn pick(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<
 pub fn in_box(engine: &Engine, scene: &Scene, project: &Path, cache: &mut HashMap<String, (Vec3, Vec3)>, r: Rect) -> Vec<EntityId> {
     let mut found = Vec::new();
     for e in &scene.entities {
-        if !scene.active_in_hierarchy(e.id) {
+        if crate::terrain::is_terrain(e) || !scene.active_in_hierarchy(e.id) {
             continue;
         }
         //a part's decals and textures go with it rather than on their own
@@ -310,7 +327,7 @@ fn ring_points(engine: &Engine, center: Vec3, axis: Vec3, radius: f32) -> Vec<Op
 /// Draws the gizmo for the selected entity and lets it be dragged.
 /// Returns true while the mouse is on or dragging the gizmo (so clicks don't select).
 pub fn gizmo(ui: &mut Ui, scene: &mut Scene, selected: EntityId, tool: Tool, drag: &mut Option<GizmoDrag>, viewport: Rect) -> bool {
-    if tool == Tool::View || scene.get(selected).is_none() {
+    if matches!(tool, Tool::Select | Tool::Paint) || scene.get(selected).is_none() || crate::terrain_paint::is_ground(scene, selected) {
         *drag = None;
         return false;
     }
@@ -349,7 +366,7 @@ pub fn gizmo(ui: &mut Ui, scene: &mut Scene, selected: EntityId, tool: Tool, dra
                 consider(i, d);
             }
         }
-        Tool::View => {}
+        Tool::Select | Tool::Paint => {}
     }
     let hover = hover.filter(|_| viewport.contains(mouse) && !ui.mouse_over_ui());
 
@@ -420,7 +437,7 @@ pub fn gizmo(ui: &mut Ui, scene: &mut Scene, selected: EntityId, tool: Tool, dra
                 let _ = d;
             }
         }
-        Tool::View => {}
+        Tool::Select | Tool::Paint => {}
     }
     hover.is_some() || drag.is_some()
 }
@@ -503,7 +520,7 @@ fn apply_drag(engine: &Engine, scene: &mut Scene, d: &GizmoDrag, tool: Tool, mou
             }
             entity.transform.scale = scale;
         }
-        Tool::View => {}
+        Tool::Select | Tool::Paint => {}
     }
 }
 
@@ -536,8 +553,23 @@ fn has_icon(e: &crate::scene::Entity, selected: Option<EntityId>) -> bool {
 /// Lights and cameras are drawn as outlines of what they are: a bulb for a point light, a cone
 /// for a spot light, a sun with its rays for the sun, and a camera with its view; picked, a
 /// light also shows how far it reaches.
+///
+/// So a place with dozens of lamps doesn't disappear under wire, as in Unity and Godot: what
+/// isn't picked is drawn fainter, fades out with distance, and an icon landing on top of one
+/// already drawn is left out (the picked one always shows, with its full reach).
 pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
-    for e in &scene.entities {
+    /// Icons are full size (which is small) up to this far away (world units), then shrink
+    /// with distance like the things around them, and fade out to nothing by `GONE`.
+    const FULL: f32 = 12.0;
+    const FADE_FROM: f32 = 30.0;
+    const GONE: f32 = 50.0;
+    /// Icons nearer each other than this on screen (pixels) are drawn once.
+    const SPACING: f32 = 16.0;
+    let camera = ui.e.camera.position;
+    let mut drawn: Vec<Vec2> = Vec::new();
+    //the picked one first, so the others make room for it
+    let order = scene.entities.iter().filter(|e| selected == Some(e.id)).chain(scene.entities.iter().filter(|e| selected != Some(e.id)));
+    for e in order {
         if !has_icon(e, selected) {
             continue;
         }
@@ -545,15 +577,22 @@ pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
         let at = world.w_axis.truncate();
         let Some(p) = ui.e.world_to_screen(at) else { continue };
         let picked = selected == Some(e.id);
+        let distance = at.distance(camera);
+        let fade = if picked { 1.0 } else { (1.0 - (distance - FADE_FROM) / (GONE - FADE_FROM)).clamp(0.0, 1.0) * 0.6 };
+        let scale = if picked { 1.0 } else { 0.7 * (FULL / distance.max(FULL)).max(0.35) };
+        if fade <= 0.02 || (!picked && drawn.iter().any(|d| d.distance(p) < SPACING)) {
+            continue;
+        }
+        drawn.push(p);
         let highlight = Vec4::new(1.0, 0.6, 0.15, 1.0);
-        let mut pen = Pen { ui: &mut *ui, color: Vec4::ONE };
+        let mut pen = Pen { ui: &mut *ui, color: Vec4::ONE, scale };
         if let Some(l) = &e.light {
             //the light's own colour, brightened so a dim or dark one still shows
             let c = l.color / l.color.max_element().max(1e-3);
-            pen.color = if picked { highlight } else { (c * 0.75 + Vec3::splat(0.25)).extend(1.0) };
+            pen.color = if picked { highlight } else { (c * 0.75 + Vec3::splat(0.25)).extend(fade) };
             light_outline(&mut pen, world, at, p, l, picked);
         } else if let Some(camera) = &e.camera {
-            pen.color = if picked { highlight } else { Vec4::new(0.8, 0.85, 0.95, 1.0) };
+            pen.color = if picked { highlight } else { Vec4::new(0.8, 0.85, 0.95, fade) };
             camera_outline(&mut pen, world, at, camera.fov);
         } else {
             let r = Rect::new(p.x - 10.0, p.y - 10.0, 20.0, 20.0);
@@ -568,12 +607,14 @@ pub fn draw_icons(ui: &mut Ui, scene: &Scene, selected: Option<EntityId>) {
 struct Pen<'a, 'b> {
     ui: &'a mut Ui<'b>,
     color: Vec4,
+    /// How big icons are drawn (1 = full size): smaller further away.
+    scale: f32,
 }
 
 impl Pen<'_, '_> {
     fn flat(&mut self, a: Vec2, b: Vec2) {
-        self.ui.line(a, b, 3.5, Vec4::new(0.0, 0.0, 0.0, 0.45));
-        self.ui.line(a, b, 1.5, self.color);
+        self.ui.line(a, b, 2.5, Vec4::new(0.0, 0.0, 0.0, 0.4 * self.color.w));
+        self.ui.line(a, b, 1.0, self.color);
     }
 
     /// A line in the world (left out if it goes behind the camera).
@@ -617,20 +658,21 @@ fn light_outline(pen: &mut Pen, world: Mat4, at: Vec3, p: Vec2, light: &crate::s
     match light.kind {
         LightKind::Point => {
             //a light bulb: the glass, its neck, the screw base, and rays off the top
-            let glass = p + Vec2::new(0.0, -4.0);
-            let r = 8.0;
+            let k = pen.scale;
+            let glass = p + Vec2::new(0.0, -4.0 * k);
+            let r = 8.0 * k;
             let open = 0.75; //how far either side of straight down the glass opens to the neck
             pen.arc(glass, r, FRAC_PI_2 + open, FRAC_PI_2 - open + TAU);
             let (left, right) = (glass + Vec2::new(-(open.sin()) * r, open.cos() * r), glass + Vec2::new(open.sin() * r, open.cos() * r));
-            let base = p.y + 8.0;
-            pen.flat(left, Vec2::new(p.x - 3.5, base));
-            pen.flat(right, Vec2::new(p.x + 3.5, base));
-            for (y, half) in [(base, 3.5), (base + 3.0, 3.0), (base + 6.0, 1.5)] {
+            let base = p.y + 8.0 * k;
+            pen.flat(left, Vec2::new(p.x - 3.5 * k, base));
+            pen.flat(right, Vec2::new(p.x + 3.5 * k, base));
+            for (y, half) in [(base, 3.5 * k), (base + 3.0 * k, 3.0 * k), (base + 6.0 * k, 1.5 * k)] {
                 pen.flat(Vec2::new(p.x - half, y), Vec2::new(p.x + half, y));
             }
             for angle in [-90.0f32, -135.0, -45.0, 180.0, 0.0] {
                 let d = Vec2::from_angle(angle.to_radians());
-                pen.flat(glass + d * (r + 3.0), glass + d * (r + 7.0));
+                pen.flat(glass + d * (r + 3.0 * k), glass + d * (r + 7.0 * k));
             }
             if picked {
                 //how far it reaches: a wire sphere
@@ -642,11 +684,11 @@ fn light_outline(pen: &mut Pen, world: Mat4, at: Vec3, p: Vec2, light: &crate::s
         }
         LightKind::Spot => {
             //its cone: from the light out to a ring, as long as its reach when picked
-            let length = if picked { light.range.max(0.0) } else { world_size(pen.ui.e, at, 46.0) };
+            let length = if picked { light.range.max(0.0) } else { world_size(pen.ui.e, at, 26.0 * pen.scale) };
             let half = light.outer_angle.max(light.inner_angle).clamp(1.0, 89.0).to_radians();
             let end = at + forward * length;
             let radius = length * half.tan();
-            pen.circle(end, side * radius, up * radius, 32);
+            pen.circle(end, side * radius, up * radius, if picked { 32 } else { 16 });
             for i in 0..4 {
                 let t = i as f32 * FRAC_PI_2;
                 pen.line(at, end + (side * t.cos() + up * t.sin()) * radius);
@@ -657,22 +699,23 @@ fn light_outline(pen: &mut Pen, world: Mat4, at: Vec3, p: Vec2, light: &crate::s
                 pen.circle(end, side * inner, up * inner, 32);
             }
             //a small housing at the light itself
-            let housing = world_size(pen.ui.e, at, 7.0);
+            let housing = world_size(pen.ui.e, at, 7.0 * pen.scale);
             pen.circle(at, side * housing, up * housing, 16);
         }
         LightKind::Directional => {
             //a sun: a ring with rays round it...
-            let r = 7.0;
+            let k = pen.scale;
+            let r = 7.0 * k;
             pen.arc(p, r, 0.0, TAU);
             for i in 0..8 {
                 let d = Vec2::from_angle(i as f32 * PI / 4.0);
-                pen.flat(p + d * (r + 3.0), p + d * (r + 8.0));
+                pen.flat(p + d * (r + 3.0 * k), p + d * (r + 8.0 * k));
             }
             //...and parallel arrows the way its light falls
-            let size = world_size(pen.ui.e, at, 60.0);
-            let spread = world_size(pen.ui.e, at, 14.0);
+            let size = world_size(pen.ui.e, at, 60.0 * pen.scale);
+            let spread = world_size(pen.ui.e, at, 14.0 * pen.scale);
             for offset in [Vec3::ZERO, side * spread, -side * spread] {
-                let start = at + offset + forward * world_size(pen.ui.e, at, 18.0);
+                let start = at + offset + forward * world_size(pen.ui.e, at, 18.0 * pen.scale);
                 let tip = start + forward * size * if offset == Vec3::ZERO { 1.0 } else { 0.7 };
                 pen.line(start, tip);
                 let barb = size * 0.18;
@@ -688,7 +731,7 @@ fn camera_outline(pen: &mut Pen, world: Mat4, at: Vec3, fov: f32) {
     let forward = crate::sync::forward(world);
     let right = world.transform_vector3(Vec3::X).normalize_or(Vec3::X);
     let up = world.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
-    let s = world_size(pen.ui.e, at, 10.0);
+    let s = world_size(pen.ui.e, at, 10.0 * pen.scale);
     //the body, a box behind the lens
     let corner = |x: f32, y: f32, z: f32| at + right * x * s + up * y * s - forward * z * s;
     let back: Vec<Vec3> = [(-1.0, -0.7), (1.0, -0.7), (1.0, 0.7), (-1.0, 0.7)].iter().map(|&(x, y)| corner(x, y, 2.0)).collect();
@@ -713,4 +756,22 @@ fn camera_outline(pen: &mut Pen, world: Mat4, at: Vec3, fov: f32) {
     let top = at + forward * depth + up * half * 1.25;
     pen.line(far[3] * 0.5 + far[2] * 0.5 - right * half * 0.4 + up * half * 0.05, top);
     pen.line(far[3] * 0.5 + far[2] * 0.5 + right * half * 0.4 + up * half * 0.05, top);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::near;
+    use crate::sync::NEAR;
+
+    #[test]
+    fn sees_closer_only_beside_something_small() {
+        //zoomed in, then flown off
+        assert_eq!(near(0.3, 40.0), NEAR);
+        assert_eq!(near(0.3, f32::INFINITY), NEAR);
+        //right up to a small thing
+        assert_eq!(near(0.3, 0.0), 0.02);
+        assert!(near(1.0, 0.3) < 0.3);
+        //an ordinary view with something beside it
+        assert_eq!(near(10.0, 0.0), NEAR);
+    }
 }

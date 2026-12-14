@@ -2,111 +2,32 @@
 //! Roblox scripts runtime lays them out each frame (see `step_gui` in the prelude) and leaves a
 //! list of `Cmd`s in the World; this draws them over the game view with the engine's 2D overlay.
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use glam::{Mat3, Vec2, Vec3, Vec4};
-use wrath_game_engine::{Engine, FontId, Rect, TextureId};
+use glam::{Mat3, Vec2, Vec4};
+use mobius_game_engine::{Engine, FontId, Rect, TextureId};
 
-use crate::scene::{EntityId, Scene};
+use crate::scene::Scene;
 
-/// Where the commands after a `Cmd::Space` are drawn.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Space {
-    /// The game view, in pixels from its top left.
-    Screen,
-    /// A part's face (a SurfaceGui): canvas pixel (u, v) is at `origin + right * u + down * v`.
-    Plane { origin: Vec3, right: Vec3, down: Vec3, normal: Vec3, part: Option<EntityId>, size: Vec2 },
-    /// A BillboardGui: its canvas, `size` pixels, centred on where `anchor` is seen, moved by
-    /// `offset` pixels. Hidden behind parts unless `on_top`.
-    Billboard { anchor: Vec3, offset: Vec2, size: Vec2, on_top: bool, part: Option<EntityId> },
-}
+pub use crate::gui_cmds::*;
 
-#[derive(Clone, Debug, Default)]
-pub struct TextStyle {
-    pub family: String,
-    pub weight: u16,
-    pub italic: bool,
-    pub size: f32,
-    /// 0 left/top, 1 centre, 2 right/bottom.
-    pub align: (u8, u8),
-    pub wrapped: bool,
-    pub scaled: bool,
-    pub stroke: Option<(Vec4, f32)>,
-    pub line_height: f32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ImageStyle {
-    /// 0 stretch, 1 slice, 2 tile, 3 fit, 4 crop.
-    pub scale_type: u8,
-    /// SliceCenter, in image pixels: left, top, right, bottom.
-    pub slice: [f32; 4],
-    pub slice_scale: f32,
-    pub tile: Vec2,
-    /// ImageRectOffset and ImageRectSize (zero size: the whole image).
-    pub rect_offset: Vec2,
-    pub rect_size: Vec2,
-}
-
-#[derive(Clone, Debug)]
-pub enum Cmd {
-    Space(Space),
-    /// A rectangle with rounded corners of `radius`; with `corners` it's shaded between the four
-    /// colours (top left, top right, bottom right, bottom left).
-    Rect { rect: Rect, clip: Option<Rect>, color: Vec4, radius: f32, corners: Option<[Vec4; 4]> },
-    /// An outline `thickness` wide just inside `rect`.
-    Stroke { rect: Rect, clip: Option<Rect>, color: Vec4, radius: f32, thickness: f32 },
-    Image { rect: Rect, clip: Option<Rect>, color: Vec4, image: String, style: ImageStyle },
-    Text { rect: Rect, clip: Option<Rect>, color: Vec4, text: String, style: TextStyle },
-}
-
-/// What the scripts need of the camera to lay out billboards.
-#[derive(Clone, Copy, Debug)]
-pub struct CameraInfo {
-    pub position: Vec3,
-    pub forward: Vec3,
-    pub up: Vec3,
-    /// Vertical field of view, in degrees.
-    pub fov: f32,
-    pub view: Vec2,
-    /// World to clip space (projection * view), for turning the mouse into a world point.
-    pub view_proj: glam::Mat4,
-}
-
-impl Default for CameraInfo {
-    fn default() -> Self {
-        Self { position: Vec3::ZERO, forward: -Vec3::Z, up: Vec3::Y, fov: 70.0, view: Vec2::new(1280.0, 720.0), view_proj: glam::Mat4::IDENTITY }
-    }
-}
-
-impl CameraInfo {
-    pub fn of(engine: &Engine, view: Vec2) -> Self {
-        let c = &engine.camera;
-        let view_proj = c.projection_matrix(view.x / view.y.max(1.0)) * c.view_matrix();
-        Self { position: c.position, forward: c.front.normalize_or_zero(), up: c.up, fov: c.fov, view, view_proj }
-    }
-
-    /// Where a point of the view (pixels from its top left) meets the z = 0 plane, the plane 2D
-    /// games are on. None if the camera looks along that plane.
-    pub fn on_ground_plane(&self, at: Vec2) -> Option<Vec3> {
-        let ndc = Vec2::new(at.x / self.view.x.max(1.0) * 2.0 - 1.0, 1.0 - at.y / self.view.y.max(1.0) * 2.0);
-        let inverse = self.view_proj.inverse();
-        let near = inverse.project_point3(ndc.extend(-1.0));
-        let far = inverse.project_point3(ndc.extend(1.0));
-        let dir = far - near;
-        if dir.z.abs() < 1e-6 {
-            return None;
-        }
-        Some(near + dir * (-near.z / dir.z))
-    }
+/// Where the engine's camera is, for laying out world-space GUIs.
+pub fn camera_info(engine: &Engine, view: Vec2) -> CameraInfo {
+    let c = &engine.camera;
+    let view_proj = c.projection_matrix(view.x / view.y.max(1.0)) * c.view_matrix();
+    CameraInfo { position: c.position, forward: c.front.normalize_or_zero(), up: c.up, fov: c.fov, view, view_proj }
 }
 
 /// The fonts and images GUIs use, loaded the first time they're drawn.
 #[derive(Default)]
 pub struct Gui {
     fonts: HashMap<(String, u16, bool), Option<FontId>>,
+    /// Pictures scripts draw, and which version of each is shown.
+    drawn: HashMap<String, (TextureId, u64)>,
     images: HashMap<String, Option<(TextureId, Vec2)>>,
     /// The emoji font (once looked for), and each emoji's picture.
+    /// ViewportFrames' pictures (see `Sync::little_scenes`).
+    pub scenes: crate::sync::extras::Pictures,
     emoji_font: Option<Option<crate::emoji::Font>>,
     emoji: HashMap<char, Option<TextureId>>,
 }
@@ -118,18 +39,21 @@ type Emoji = HashMap<char, TextureId>;
 const FONT_PIXELS: f32 = 48.0;
 
 impl Gui {
-    fn font(&mut self, engine: &mut Engine, project: &Path, style: &TextStyle, fallback: FontId) -> FontId {
-        let key = (style.family.clone(), style.weight, style.italic);
+    fn font(&mut self, engine: &mut Engine, project: &Path, (family, weight, italic): (&str, u16, bool), fallback: FontId) -> FontId {
+        let key = (family.to_string(), weight, italic);
         if let Some(font) = self.fonts.get(&key) {
             return font.unwrap_or(fallback);
         }
-        let mut font = crate::roblox_fonts::resolve(project, &style.family, style.weight, style.italic)
+        let mut font = crate::roblox_fonts::resolve(project, family, weight, italic)
             .and_then(|path| engine.load_font(&path.to_string_lossy(), FONT_PIXELS).ok());
-        if font.is_none() && !style.family.contains("SourceSans") {
+        if font.is_none() && !family.contains("SourceSans") {
             //Roblox's own default, if Studio is here
-            font = crate::roblox_fonts::resolve(project, "SourceSansPro", style.weight, false).and_then(|path| engine.load_font(&path.to_string_lossy(), FONT_PIXELS).ok());
+            font = crate::roblox_fonts::resolve(project, "SourceSansPro", weight, false).and_then(|path| engine.load_font(&path.to_string_lossy(), FONT_PIXELS).ok());
         }
         self.fonts.insert(key, font);
+        let used = font.unwrap_or(fallback);
+        let widths = (0..crate::gui_cmds::MEASURED).map(|c| char::from_u32(c).map_or(0.0, |c| engine.ui_text_width(used, 1.0, c.encode_utf8(&mut [0; 4])))).collect();
+        crate::gui_cmds::LETTERS.lock().unwrap().get_or_insert_default().insert((family.to_string(), weight), widths);
         font.unwrap_or(fallback)
     }
 
@@ -155,10 +79,27 @@ impl Gui {
     }
 
     fn image(&mut self, engine: &mut Engine, project: &Path, content: &str) -> Option<(TextureId, Vec2)> {
+        let portrait = crate::person::portrait(content);
+        let content = portrait.as_deref().unwrap_or(content);
+        if content.starts_with(crate::pixels::NAME) {
+            //(one scripts draw on: copied over again when they have)
+            let images = crate::pixels::all();
+            let image = images.get(content)?;
+            let (w, h) = (image.size.x as u32, image.size.y as u32);
+            let (id, version) = match self.drawn.get(content) {
+                Some(&shown) => shown,
+                None => (engine.add_texture_rgba(w, h, &image.pixels, false).ok()?, image.version),
+            };
+            if version != image.version {
+                engine.update_texture_rgba(id, w, h, &image.pixels, false).ok()?;
+            }
+            self.drawn.insert(content.to_string(), (id, image.version));
+            return Some((id, image.size.as_vec2()));
+        }
         if let Some(image) = self.images.get(content) {
             return *image;
         }
-        let image = image_path(project, content).and_then(|path| {
+        let image = crate::looks::image_path(project, content).and_then(|path| {
             let size = png_size(&path)?;
             let texture = engine.load_texture(&path.to_string_lossy()).ok()?;
             Some((texture, size))
@@ -168,7 +109,7 @@ impl Gui {
     }
 
     /// Draws a frame's GUI commands over the game view `view` (in window points).
-    pub fn draw(&mut self, engine: &mut Engine, project: &Path, scene: &Scene, _character: Option<EntityId>, view: Rect, commands: &[Cmd], fallback: FontId) {
+    pub fn draw(&mut self, engine: &mut Engine, project: &Path, scene: &Scene, view: Rect, commands: &[Cmd], fallback: FontId) {
         if commands.is_empty() {
             return;
         }
@@ -239,16 +180,26 @@ impl Gui {
                         engine.ui_rect_outline(at(rect), *thickness, *color);
                     }
                 }
+                Cmd::Scene { rect, clip: c, color, frame, .. } => {
+                    let Some(texture) = self.scenes.get(*frame) else { continue };
+                    engine.ui_clip(clip(c).or(transform.is_none().then_some(view)));
+                    engine.ui_image(texture, at(rect), *color);
+                }
                 Cmd::Image { rect, clip: c, color, image, style } => {
                     let Some((texture, size)) = self.image(engine, project, image) else { continue };
                     engine.ui_clip(clip(c).or(transform.is_none().then_some(view)));
                     draw_image(engine, texture, size, at(rect), *color, style);
                 }
                 Cmd::Text { rect, clip: c, color, text, style } => {
-                    let font = self.font(engine, project, style, fallback);
+                    let font = self.font(engine, project, (&style.family, style.weight, style.italic), fallback);
+                    let fonts = style.spans.iter().map(|s| {
+                        let family = s.family.as_deref().unwrap_or(&style.family);
+                        self.font(engine, project, (family, s.weight.unwrap_or(style.weight), s.italic || style.italic), fallback)
+                    }).collect();
                     let emoji = if text.chars().any(crate::emoji::is_emoji) { self.emoji_in(engine, project, text) } else { Emoji::new() };
+                    let starts = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
                     engine.ui_clip(clip(c).or(transform.is_none().then_some(view)));
-                    draw_text(engine, font, at(rect), *color, text, style, &emoji);
+                    Letters { text, starts, style, font, fonts, emoji }.draw(engine, at(rect), *color);
                 }
             }
         }
@@ -263,30 +214,6 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     let x1 = (a.x + a.w).min(b.x + b.w);
     let y1 = (a.y + a.h).min(b.y + b.h);
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-}
-
-/// An image's file in the project: "rbxassetid://123" and the like were downloaded at import
-/// into Roblox/Assets; "rbxasset://textures/x.png" came from Roblox Studio.
-fn image_path(project: &Path, content: &str) -> Option<PathBuf> {
-    let content = content.trim();
-    if content.is_empty() {
-        return None;
-    }
-    let path = if let Some(builtin) = content.strip_prefix("rbxasset://") {
-        let name = Path::new(builtin).with_extension("").to_string_lossy().replace(['/', '\\'], "_");
-        project.join("Roblox/Assets/builtin").join(format!("{name}.png"))
-    } else {
-        let rest = match content.strip_prefix("rbxassetid://") {
-            Some(rest) => rest,
-            None => content.find("id=").map(|at| &content[at + 3..]).unwrap_or(content),
-        };
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            return None;
-        }
-        project.join("Roblox/Assets").join(format!("{digits}.png"))
-    };
-    path.is_file().then_some(path)
 }
 
 /// A PNG's size in pixels, from its header.
@@ -372,152 +299,231 @@ fn draw_image(engine: &mut Engine, texture: TextureId, size: Vec2, rect: Rect, c
     }
 }
 
-/// Breaks text into lines: at its line breaks and, when wrapped, between words that don't fit `width`.
-/// A piece of a line: text in the font, or an emoji picture.
-enum Piece<'a> {
-    Text(&'a str),
-    Emoji(TextureId),
+/// A text to lay out: what its letters are and how they look.
+struct Letters<'a> {
+    text: &'a str,
+    /// Where each letter starts in the text, and where the text ends.
+    starts: Vec<usize>,
+    style: &'a TextStyle,
+    font: FontId,
+    /// The fonts of the style's spans.
+    fonts: Vec<FontId>,
+    emoji: Emoji,
 }
 
-fn pieces<'a>(line: &'a str, emoji: &Emoji) -> Vec<Piece<'a>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for (at, c) in line.char_indices() {
-        let picture = emoji.get(&c);
-        if picture.is_some() || (!emoji.is_empty() && crate::emoji::is_invisible(c)) {
-            if at > start {
-                out.push(Piece::Text(&line[start..at]));
-            }
-            if let Some(t) = picture {
-                out.push(Piece::Emoji(*t));
-            }
-            start = at + c.len_utf8();
+/// Letters of a line that look alike: in the font (and as a span says), or one emoji picture.
+struct Run {
+    from: usize,
+    to: usize,
+    span: Option<usize>,
+    picture: Option<TextureId>,
+}
+
+impl<'a> Letters<'a> {
+    fn letter(&self, i: usize) -> char {
+        self.text[self.starts[i]..].chars().next().unwrap_or(' ')
+    }
+
+    fn slice(&self, from: usize, to: usize) -> &'a str {
+        &self.text[self.starts[from]..self.starts[to]]
+    }
+
+    fn runs(&self, from: usize, to: usize) -> Vec<Run> {
+        let mut out: Vec<Run> = Vec::new();
+        if self.emoji.is_empty() && self.style.spans.is_empty() {
+            out.push(Run { from, to, span: None, picture: None });
+            return out;
         }
-    }
-    if start < line.len() {
-        out.push(Piece::Text(&line[start..]));
-    }
-    out
-}
-
-/// How wide a line is, its emoji counted as squares.
-fn line_width(engine: &Engine, font: FontId, size: f32, line: &str, emoji: &Emoji) -> f32 {
-    if emoji.is_empty() {
-        return engine.ui_text_width(font, size, line);
-    }
-    pieces(line, emoji).iter().map(|p| match p {
-        Piece::Text(t) => engine.ui_text_width(font, size, t),
-        Piece::Emoji(_) => size,
-    }).sum()
-}
-
-fn lines(engine: &Engine, font: FontId, text: &str, size: f32, wrap: Option<f32>, emoji: &Emoji) -> Vec<String> {
-    let mut out = Vec::new();
-    for paragraph in text.split('\n') {
-        let Some(width) = wrap else {
-            out.push(paragraph.to_string());
-            continue;
-        };
-        let mut line = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && line_width(engine, font, size, &candidate, emoji) > width + 0.5 {
-                out.push(std::mem::take(&mut line));
-                line = word.to_string();
-            } else {
-                line = candidate;
+        for i in from..to {
+            let c = self.letter(i);
+            let picture = self.emoji.get(&c).copied();
+            if picture.is_none() && !self.emoji.is_empty() && crate::emoji::is_invisible(c) {
+                continue;
+            }
+            let span = self.style.spans.iter().position(|s| s.from <= i && i < s.to);
+            match out.last_mut() {
+                Some(run) if picture.is_none() && run.picture.is_none() && run.span == span && run.to == i => run.to += 1,
+                _ => out.push(Run { from: i, to: i + 1, span, picture }),
             }
         }
-        out.push(line);
+        out
     }
-    out
-}
 
-/// The largest whole text size (up to Roblox's 100) at which the text fits the rect.
-fn scaled_size(engine: &Engine, font: FontId, text: &str, rect: Rect, style: &TextStyle, emoji: &Emoji) -> f32 {
-    let fits = |size: f32| {
-        let wrap = style.wrapped.then_some(rect.w);
-        let lines = lines(engine, font, text, size, wrap, emoji);
-        let height = lines.len() as f32 * size * style.line_height;
-        height <= rect.h + 0.5 && lines.iter().all(|l| line_width(engine, font, size, l, emoji) <= rect.w + 0.5)
-    };
-    let (mut low, mut high) = (1.0f32, style.size.clamp(1.0, 100.0));
-    if fits(high) {
-        return high;
+    /// How big a run's letters are, in a text of this size.
+    fn size(&self, run: &Run, size: f32) -> f32 {
+        let own = run.span.and_then(|s| self.style.spans[s].size);
+        own.map_or(size, |own| if self.style.scaled { own * size / self.style.size.max(1.0) } else { own })
     }
-    while high - low > 0.5 {
-        let mid = ((low + high) / 2.0).floor().max(low + 0.5);
-        if fits(mid) {
-            low = mid;
-        } else {
-            high = mid;
+
+    fn run_width(&self, engine: &Engine, run: &Run, size: f32) -> f32 {
+        let size = self.size(run, size);
+        if run.picture.is_some() {
+            return size;
         }
+        engine.ui_text_width(run.span.map_or(self.font, |s| self.fonts[s]), size, self.slice(run.from, run.to))
     }
-    low
-}
 
-fn draw_text(engine: &mut Engine, font: FontId, rect: Rect, color: Vec4, text: &str, style: &TextStyle, emoji: &Emoji) {
-    if text.trim().is_empty() || color.w <= 0.004 {
-        return;
+    fn width(&self, engine: &Engine, size: f32, from: usize, to: usize) -> f32 {
+        self.runs(from, to).iter().map(|r| self.run_width(engine, r, size)).sum()
     }
-    let size = if style.scaled { scaled_size(engine, font, text, rect, style, emoji) } else { style.size };
-    if size < 1.0 {
-        return;
-    }
-    let lines = lines(engine, font, text, size, style.wrapped.then_some(rect.w), emoji);
-    let (_, line_height) = engine.ui_font_metrics(font);
-    let advance = size * style.line_height.max(0.1);
-    let block = lines.len() as f32 * advance;
-    let top = match style.align.1 {
-        0 => rect.y,
-        2 => rect.y + rect.h - block,
-        _ => rect.y + (rect.h - block) / 2.0,
-    };
-    //the font's lines are a little taller than the text size: centre them on each line
-    let nudge = (advance - line_height * size) / 2.0;
-    for (i, line) in lines.iter().enumerate() {
-        let width = line_width(engine, font, size, line, emoji);
-        let x = match style.align.0 {
-            0 => rect.x,
-            2 => rect.x + rect.w - width,
-            _ => rect.x + (rect.w - width) / 2.0,
-        };
-        let line_top = top + i as f32 * advance;
-        let at = Vec2::new(x, line_top + nudge);
-        let parts = pieces(line, emoji);
-        //the outline first (emoji have none), then the text over it
-        if let Some((stroke, thickness)) = style.stroke {
-            if stroke.w > 0.004 && thickness > 0.0 {
-                let steps = if thickness > 2.0 { 16 } else { 8 };
-                for k in 0..steps {
-                    let angle = k as f32 / steps as f32 * std::f32::consts::TAU;
-                    let offset = Vec2::new(angle.cos(), angle.sin()) * thickness;
-                    let mut pen = at.x;
-                    for p in &parts {
-                        match p {
-                            Piece::Text(t) => {
-                                engine.ui_text(font, Vec2::new(pen, at.y) + offset, size, stroke, t);
-                                pen += engine.ui_text_width(font, size, t);
-                            }
-                            Piece::Emoji(_) => pen += size,
-                        }
+
+    /// Breaks it into lines: at its line breaks and, when wrapped, between words that don't fit.
+    fn lines(&self, engine: &Engine, size: f32, wrap: Option<f32>) -> Vec<(usize, usize)> {
+        let (mut out, mut start, end) = (Vec::new(), 0, self.starts.len() - 1);
+        loop {
+            let stop = (start..end).find(|i| self.text.as_bytes()[self.starts[*i]] == b'\n').unwrap_or(end);
+            if let Some(width) = wrap {
+                let (mut from, mut word) = (start, start);
+                while word < stop {
+                    let next = (word..stop).find(|i| self.text.as_bytes()[self.starts[*i]] == b' ').unwrap_or(stop);
+                    if word > from && self.width(engine, size, from, next) > width + 0.5 {
+                        out.push((from, word - 1));
+                        from = word;
                     }
+                    //(a word too long for a line is cut)
+                    while !self.style.scaled && next > from + 1 && self.width(engine, size, from, next) > width + 0.5 {
+                        let mut fits = next - 1;
+                        while fits > from + 1 && self.width(engine, size, from, fits) > width + 0.5 {
+                            fits -= 1;
+                        }
+                        out.push((from, fits));
+                        from = fits;
+                    }
+                    word = next + 1;
                 }
+                out.push((from, stop));
+            } else {
+                out.push((start, stop));
+            }
+            if stop == end {
+                return out;
+            }
+            start = stop + 1;
+        }
+    }
+
+    /// How tall a line of a text of this size is, for its biggest letters.
+    fn height(&self, (from, to): (usize, usize), size: f32) -> f32 {
+        let biggest = if self.style.spans.iter().all(|s| s.size.is_none()) { size } else {
+            self.runs(from, to).iter().map(|r| self.size(r, size)).fold(0.0, f32::max).max(if from == to { size } else { 1.0 })
+        };
+        biggest * self.style.line_height.max(0.1)
+    }
+
+    /// The largest whole text size (up to Roblox's 100) at which the text fits the rect.
+    fn scaled_size(&self, engine: &Engine, rect: Rect) -> f32 {
+        let fits = |size: f32| {
+            let lines = self.lines(engine, size, self.style.wrapped.then_some(rect.w));
+            let height: f32 = lines.iter().map(|l| self.height(*l, size)).sum();
+            height <= rect.h + 0.5 && lines.iter().all(|l| self.width(engine, size, l.0, l.1) <= rect.w + 0.5)
+        };
+        let (mut low, mut high) = (1.0f32, self.style.size.clamp(1.0, 100.0));
+        if fits(high) {
+            return high;
+        }
+        while high - low > 0.5 {
+            let mid = ((low + high) / 2.0).floor().max(low + 0.5);
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid;
             }
         }
-        let mut pen = at.x;
-        for p in &parts {
-            match p {
-                Piece::Text(t) => {
-                    engine.ui_text(font, Vec2::new(pen, at.y), size, color, t);
-                    pen += engine.ui_text_width(font, size, t);
+        low
+    }
+
+    fn draw(&self, engine: &mut Engine, rect: Rect, color: Vec4) {
+        let style = self.style;
+        if self.text.trim().is_empty() && style.caret.is_none() || color.w <= 0.004 {
+            return;
+        }
+        let size = if style.scaled { self.scaled_size(engine, rect) } else { style.size };
+        if size < 1.0 {
+            return;
+        }
+        let lines = self.lines(engine, size, style.wrapped.then_some(rect.w));
+        let block: f32 = lines.iter().map(|l| self.height(*l, size)).sum();
+        let mut line_top = match style.align.1 {
+            0 => rect.y,
+            2 => rect.y + rect.h - block,
+            _ => rect.y + (rect.h - block) / 2.0,
+        };
+        for &(from, to) in &lines {
+            let advance = self.height((from, to), size);
+            let width = self.width(engine, size, from, to);
+            let x = match style.align.0 {
+                0 => rect.x,
+                2 => rect.x + rect.w - width,
+                _ => rect.x + (rect.w - width) / 2.0,
+            };
+            if let Some((cursor, selected)) = style.caret {
+                let at = |i: usize| x + self.width(engine, size, from, i);
+                let (low, high) = (cursor.min(selected).clamp(from, to), cursor.max(selected).clamp(from, to));
+                let (low_x, high_x, here) = (at(low), at(high), (from..=to).contains(&cursor).then(|| at(cursor)));
+                if high > low {
+                    engine.ui_rect(Rect::new(low_x, line_top, high_x - low_x, advance), Vec4::new(0.2, 0.45, 0.9, 0.5));
                 }
-                Piece::Emoji(texture) => {
-                    let box_top = line_top + (advance - size) / 2.0;
-                    engine.ui_image(*texture, Rect::new(pen, box_top, size, size), Vec4::new(1.0, 1.0, 1.0, color.w));
-                    pen += size;
+                if let Some(x) = here && engine.time().fract() < 0.55 {
+                    engine.ui_rect(Rect::new(x, line_top, (size / 14.0).max(1.0), advance), color);
                 }
             }
+            let mut pen = x;
+            let seen = style.visible.unwrap_or(usize::MAX);
+            let cut = style.cut && !style.wrapped && width > rect.w + 0.5;
+            let dots = engine.ui_text_width(self.font, size, "...");
+            let to = if cut { (from..to).rev().find(|t| self.width(engine, size, from, *t) + dots <= rect.w).unwrap_or(from) } else { to };
+            if cut {
+                pen = rect.x;
+                engine.ui_text(self.font, Vec2::new(rect.x + self.width(engine, size, from, to), line_top), size, color, "...");
+            }
+            for mut run in self.runs(from, to) {
+                if run.from >= seen {
+                    break;
+                }
+                run.to = run.to.min(seen);
+                let width = self.run_width(engine, &run, size);
+                let own = self.size(&run, size);
+                //(letters of different sizes stand on the same line)
+                let top = line_top + (advance - own) * if own < size { 0.8 } else { 0.5 };
+                if let Some(picture) = run.picture {
+                    engine.ui_image(picture, Rect::new(pen, top, own, own), Vec4::new(1.0, 1.0, 1.0, color.w));
+                } else {
+                    let span = run.span.map(|s| &style.spans[s]);
+                    self.draw_run(engine, &run, span, Rect::new(pen, top, width, own), color);
+                }
+                pen += width;
+            }
+            line_top += advance;
+        }
+    }
+
+    fn draw_run(&self, engine: &mut Engine, run: &Run, span: Option<&Span>, at: Rect, color: Vec4) {
+        let text = self.slice(run.from, run.to);
+        let font = run.span.map_or(self.font, |s| self.fonts[s]);
+        let size = at.h;
+        let color = span.map_or(color, |s| s.color.unwrap_or(color.truncate()).extend(s.alpha.unwrap_or(1.0) * color.w));
+        //the font's lines are a little taller than the text size: centred on it
+        let (_, line_height) = engine.ui_font_metrics(font);
+        let spot = Vec2::new(at.x, at.y + (size - line_height * size) / 2.0);
+        if let Some(mark) = span.and_then(|s| s.mark) {
+            engine.ui_rect(at, mark * Vec4::new(1.0, 1.0, 1.0, color.w));
+        }
+        //the outline first, then the text over it
+        let stroke = span.and_then(|s| s.stroke).or(self.style.stroke);
+        if let Some((stroke, thickness)) = stroke.filter(|(c, t)| c.w > 0.004 && *t > 0.0) {
+            let steps = if thickness > 2.0 { 16 } else { 8 };
+            for k in 0..steps {
+                let angle = k as f32 / steps as f32 * std::f32::consts::TAU;
+                engine.ui_text(font, spot + Vec2::new(angle.cos(), angle.sin()) * thickness, size, stroke, text);
+            }
+        }
+        engine.ui_text(font, spot, size, color, text);
+        let line = (size / 14.0).max(1.0);
+        if span.is_some_and(|s| s.underline) {
+            engine.ui_rect(Rect::new(at.x, at.y + size * 0.92, at.w, line), color);
+        }
+        if span.is_some_and(|s| s.strike) {
+            engine.ui_rect(Rect::new(at.x, at.y + size * 0.55, at.w, line), color);
         }
     }
 }
@@ -528,12 +534,12 @@ mod tests {
 
     #[test]
     fn image_paths() {
-        let dir = std::env::temp_dir().join("wrath-gui-test");
+        let dir = std::env::temp_dir().join("mobius-gui-test");
         std::fs::create_dir_all(dir.join("Roblox/Assets")).unwrap();
         std::fs::write(dir.join("Roblox/Assets/123.png"), b"x").unwrap();
-        assert!(super::image_path(&dir, "rbxassetid://123").is_some());
-        assert!(super::image_path(&dir, "http://www.roblox.com/asset/?id=123").is_some());
-        assert!(super::image_path(&dir, "rbxassetid://9").is_none());
-        assert!(super::image_path(Path::new("/nonexistent"), "").is_none());
+        assert!(crate::looks::image_path(&dir, "rbxassetid://123").is_some());
+        assert!(crate::looks::image_path(&dir, "http://www.roblox.com/asset/?id=123").is_some());
+        assert!(crate::looks::image_path(&dir, "rbxassetid://9").is_none());
+        assert!(crate::looks::image_path(Path::new("/nonexistent"), "").is_none());
     }
 }

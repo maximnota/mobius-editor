@@ -1,12 +1,15 @@
-//! The API Rust scripts use, compiled into the scripts' library by the Wrath editor.
+//! The API Rust scripts use, compiled into the scripts' library by the Mobius editor.
 //! (Generated: changes here are overwritten every time you press Play.)
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+use std::rc::Rc;
 
 /// The functions the editor hands the library. Must match the editor's `rust.rs`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Api {
     pub ctx: *mut c_void,
     pub me: u64,
@@ -29,6 +32,8 @@ pub struct Api {
     pub save_number: extern "C" fn(key: *const u8, len: usize, value: f64) -> bool,
     pub load: extern "C" fn(key: *const u8, len: usize, out: *mut u8, capacity: usize) -> usize,
     pub mouse_world: extern "C" fn(out: *mut f32),
+    pub roblox: extern "C" fn(what: u32, values: *const Raw, count: usize, result: *mut c_void, sink: Sink),
+    pub release: extern "C" fn(id: u64),
 }
 
 /// A colour, each part from 0 to 255 (more makes lights and emission glow).
@@ -149,6 +154,11 @@ const ACTIVE: u32 = 4;
 impl Ctx<'_> {
     pub fn me(&self) -> Object {
         Object(self.api.me)
+    }
+
+    /// An object as Roblox's API knows it: `ctx.instance(me).get("Transparency")`.
+    pub fn instance(&self, o: Object) -> Value {
+        Value::Object(o)
     }
 
     /// Seconds since the last frame.
@@ -287,7 +297,7 @@ impl Ctx<'_> {
         (self.api.play_sound)(path.as_ptr(), path.len(), volume);
     }
 
-    /// Keeps text between runs of the game (in ~/.wrath/saves).
+    /// Keeps text between runs of the game (in ~/.mobius/saves).
     pub fn save(&mut self, key: &str, value: &str) {
         (self.api.save_text)(key.as_ptr(), key.len(), value.as_ptr(), value.len());
     }
@@ -337,20 +347,304 @@ impl Ctx<'_> {
     }
 }
 
-/// Runs a script function, turning a panic into an error line in the console.
-pub fn guard(api: *const Api, f: impl FnOnce(&mut Ctx)) -> bool {
-    // Safety: the editor passes a valid Api for the duration of the call.
-    let api = unsafe { &*api };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut Ctx { api })));
-    match result {
-        Ok(()) => true,
-        Err(payload) => {
-            let message = payload.downcast_ref::<&str>().map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "panic".into());
-            let text = format!("Rust script panicked: {message}");
-            (api.log)(text.as_ptr(), text.len(), true);
-            false
+// ---- Roblox's API ----
+
+/// Something of Roblox's API: a number, text, an Instance, a signal, a Vector3, a function...
+///
+/// ```
+/// let part = roblox("workspace").get("Door");
+/// part.set("Transparency", 0.5);
+/// part.get("ParticleEmitter").call("Emit", args![20]);
+/// part.on("Touched", |ctx, args| ctx.log(args[0].get("Name")));
+/// let up = roblox("Vector3").call("new", args![0, 50, 0]);
+/// part.set("AssemblyLinearVelocity", part.get("AssemblyLinearVelocity") + up);
+/// ```
+///
+/// What Luau would raise an error for panics, which stops the script and says why in the console.
+#[derive(Clone)]
+pub enum Value {
+    Nil,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    List(Vec<Value>),
+    Object(Object),
+    /// Anything else, kept by the editor until it's dropped here.
+    Kept(Rc<Kept>),
+    Function(u64),
+}
+
+pub struct Kept(u64);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(api) = API.get() {
+            (api.release)(self.0);
         }
     }
+}
+
+/// One of Roblox's globals: "game", "workspace", "Instance", "Vector3", "task"...
+pub fn roblox(name: &str) -> Value {
+    ask(GLOBAL, args![name])
+}
+
+/// A Rust function for Roblox's API to call: a RemoteFunction's OnServerInvoke, a task...
+pub fn function(f: impl FnMut(&mut Ctx, &[Value]) -> Value + 'static) -> Value {
+    //(kept until the game stops, as whatever it's given to may call it at any time)
+    let f: Box<Handler> = Box::new(Box::new(f));
+    Value::Function(Box::into_raw(f) as u64)
+}
+
+type Handler = Box<dyn FnMut(&mut Ctx, &[Value]) -> Value>;
+
+/// The arguments of a call: `args![20, "text", part]`.
+#[macro_export]
+macro_rules! args {
+    ($($value:expr),* $(,)?) => { &[$($crate::mobius::Value::from($value)),*] };
+}
+pub use args;
+
+impl Value {
+    /// A property, a child or (called with `call`) a method, by name; or an item of a table.
+    pub fn get(&self, key: impl Into<Value>) -> Value {
+        ask(GET, &[self.clone(), key.into()])
+    }
+
+    pub fn set(&self, key: impl Into<Value>, value: impl Into<Value>) {
+        ask(SET, &[self.clone(), key.into(), value.into()]);
+    }
+
+    /// Calls a method of an Instance, or a function of a table (`roblox("Vector3").call("new", ...)`).
+    pub fn call(&self, name: &str, args: &[Value]) -> Value {
+        self.get(name).run(args)
+    }
+
+    /// Calls this, a function.
+    pub fn run(&self, args: &[Value]) -> Value {
+        let mut all = vec![self.clone()];
+        all.extend_from_slice(args);
+        ask(CALL, &all)
+    }
+
+    /// Runs `f` whenever an event happens: "Touched", "Changed", "PlayerAdded"...
+    pub fn on(&self, event: &str, mut f: impl FnMut(&mut Ctx, &[Value]) + 'static) {
+        let handler = function(move |ctx, args| {
+            f(ctx, args);
+            Value::Nil
+        });
+        self.get(event).call("Connect", &[handler]);
+    }
+
+    /// Calls a method that waits (WaitForChild, InvokeServer...), then `f` with what it gave back.
+    pub fn call_then(&self, name: &str, args: &[Value], mut f: impl FnMut(&mut Ctx, &[Value]) + 'static) {
+        let after = function(move |ctx, args| {
+            f(ctx, args);
+            Value::Nil
+        });
+        let mut all = vec![after, self.get(name)];
+        all.extend_from_slice(args);
+        roblox("task").call("after", &all);
+    }
+
+    pub fn is_nil(&self) -> bool {
+        matches!(self, Value::Nil)
+    }
+
+    /// As a number (0 if it isn't one).
+    pub fn number(&self) -> f64 {
+        match self {
+            Value::Number(n) => *n,
+            _ => 0.0,
+        }
+    }
+
+    /// As true or false, the way Luau sees it: everything but nil and false is true.
+    pub fn truth(&self) -> bool {
+        !matches!(self, Value::Nil | Value::Bool(false))
+    }
+
+    /// The items of a list (what GetChildren gives back, say).
+    pub fn items(&self) -> &[Value] {
+        match self {
+            Value::List(items) => items,
+            _ => &[],
+        }
+    }
+
+    /// A Vector3's X, Y and Z.
+    pub fn vec3(&self) -> Vec3 {
+        let part = |name: &str| self.get(name).number() as f32;
+        vec3(part("X"), part("Y"), part("Z"))
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Value::Text(text) => f.write_str(text),
+            Value::Number(n) => write!(f, "{n}"),
+            other => f.write_str(match &roblox("tostring").run(&[other.clone()]) {
+                Value::Text(text) => text,
+                _ => "?",
+            }),
+        }
+    }
+}
+
+macro_rules! values {
+    ($($type:ty => |$v:ident| $value:expr;)*) => {
+        $(impl From<$type> for Value {
+            fn from($v: $type) -> Value {
+                $value
+            }
+        })*
+    };
+}
+values! {
+    bool => |v| Value::Bool(v);
+    f64 => |v| Value::Number(v);
+    f32 => |v| Value::Number(v as f64);
+    i32 => |v| Value::Number(v as f64);
+    usize => |v| Value::Number(v as f64);
+    &str => |v| Value::Text(v.to_string());
+    String => |v| Value::Text(v);
+    Object => |v| Value::Object(v);
+    &Value => |v| v.clone();
+    Vec<Value> => |v| Value::List(v);
+    Vec3 => |v| roblox("Vector3").call("new", args![v.x, v.y, v.z]);
+}
+
+macro_rules! operators {
+    ($($trait:ident $method:ident $op:expr;)*) => {
+        $(impl<T: Into<Value>> $trait<T> for Value {
+            type Output = Value;
+            fn $method(self, other: T) -> Value {
+                ask($op, &[self, other.into()])
+            }
+        })*
+    };
+}
+operators! {
+    Add add ADD;
+    Sub sub SUB;
+    Mul mul MUL;
+    Div div DIV;
+}
+
+// How values cross to the editor and back. Must match the editor's `rust.rs`.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Raw {
+    kind: u32,
+    id: u64,
+    number: f64,
+    text: *const u8,
+    length: usize,
+}
+
+type Sink = extern "C" fn(result: *mut c_void, value: *const Raw);
+
+const GLOBAL: u32 = 0;
+const GET: u32 = 1;
+const SET: u32 = 2;
+const CALL: u32 = 3;
+const ADD: u32 = 4;
+const SUB: u32 = 5;
+const MUL: u32 = 6;
+const DIV: u32 = 7;
+
+thread_local! {
+    static API: Cell<Option<Api>> = const { Cell::new(None) };
+}
+
+/// Has the editor do something with Roblox's API.
+fn ask(what: u32, values: &[Value]) -> Value {
+    let api = API.get().expect("Roblox's API only works while a script is running");
+    let mut result: Result<Value, String> = Ok(Value::Nil);
+    with_raws(values, |raws| (api.roblox)(what, raws.as_ptr(), raws.len(), (&raw mut result).cast(), take));
+    result.unwrap_or_else(|e| panic!("{e}"))
+}
+
+extern "C" fn take(result: *mut c_void, value: *const Raw) {
+    // Safety: `result` is the one in `ask`, and `value` is the editor's for this call.
+    unsafe { *result.cast::<Result<Value, String>>() = read(&*value) };
+}
+
+/// Safety: the text or list is there for as long as this runs.
+unsafe fn read(raw: &Raw) -> Result<Value, String> {
+    let text = || match raw.length {
+        0 => String::new(),
+        _ => String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(raw.text, raw.length) }).into_owned(),
+    };
+    Ok(match raw.kind {
+        1 => Value::Bool(raw.number != 0.0),
+        2 => Value::Number(raw.number),
+        3 => Value::Text(text()),
+        4 => Value::Kept(Rc::new(Kept(raw.id))),
+        6 => Value::List(unsafe { read_all(raw.text.cast(), raw.length) }),
+        8 => return Err(text()),
+        _ => Value::Nil,
+    })
+}
+
+unsafe fn read_all(first: *const Raw, count: usize) -> Vec<Value> {
+    let raws = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(first, count) } };
+    raws.iter().map(|r| unsafe { read(r) }.unwrap_or(Value::Nil)).collect()
+}
+
+/// `values` as the editor reads them, for as long as `f` runs.
+fn with_raws<R>(values: &[Value], f: impl FnOnce(&[Raw]) -> R) -> R {
+    //(lists' own items are kept here until then)
+    fn convert(values: &[Value], lists: &mut Vec<Vec<Raw>>) -> Vec<Raw> {
+        let nil = Raw { kind: 0, id: 0, number: 0.0, text: std::ptr::null(), length: 0 };
+        let one = |value: &Value| match value {
+            Value::Nil => nil,
+            Value::Bool(b) => Raw { kind: 1, number: *b as u8 as f64, ..nil },
+            Value::Number(number) => Raw { kind: 2, number: *number, ..nil },
+            Value::Text(text) => Raw { kind: 3, text: text.as_ptr(), length: text.len(), ..nil },
+            Value::Kept(kept) => Raw { kind: 4, id: kept.0, ..nil },
+            Value::Object(object) => Raw { kind: 5, id: object.0, ..nil },
+            Value::List(items) => {
+                let raws = convert(items, lists);
+                let raw = Raw { kind: 6, text: raws.as_ptr().cast(), length: raws.len(), ..nil };
+                lists.push(raws);
+                raw
+            }
+            Value::Function(id) => Raw { kind: 7, id: *id, ..nil },
+        };
+        values.iter().map(one).collect()
+    }
+    let mut lists = Vec::new();
+    let raws = convert(values, &mut lists);
+    f(&raws)
+}
+
+/// The editor calls a function made with `function`.
+#[no_mangle]
+pub extern "C" fn mobius_invoke(api: *const Api, f: u64, args: *const Raw, count: usize, result: *mut c_void, sink: Sink) {
+    let value = guard(api, |ctx| {
+        // Safety: `f` is a leaked box from `function`, and the arguments are there for this call.
+        let (f, args) = unsafe { (&mut *(f as *mut Handler), read_all(args, count)) };
+        f(ctx, &args)
+    });
+    with_raws(&[value.unwrap_or(Value::Nil)], |raws| sink(result, raws.as_ptr()));
+}
+
+/// Runs a script function, turning a panic into an error line in the console.
+pub fn guard<R>(api: *const Api, f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
+    // Safety: the editor passes a valid Api for the duration of the call.
+    let api = unsafe { &*api };
+    let before = API.replace(Some(*api));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut Ctx { api })));
+    let shown = result.map_err(|payload| {
+        let message = payload.downcast_ref::<&str>().map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into());
+        let text = format!("Rust script stopped: {message}");
+        (api.log)(text.as_ptr(), text.len(), true);
+    });
+    API.set(before);
+    shown.ok()
 }

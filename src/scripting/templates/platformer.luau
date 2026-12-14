@@ -8,15 +8,15 @@ local vy = 0
 local ground
 
 function script.start(obj)
-	ground = wrath.find("Ground")
-	wrath.log("A/D to move, Space to jump")
+	ground = mobius.find("Ground")
+	mobius.log("A/D to move, Space to jump")
 end
 
 function script.update(obj, dt: number)
 	local p = obj.position
 	local x = p.x
-	if wrath.key_held("a") or wrath.key_held("left") then x -= speed * dt end
-	if wrath.key_held("d") or wrath.key_held("right") then x += speed * dt end
+	if mobius.key_held("a") or mobius.key_held("left") then x -= speed * dt end
+	if mobius.key_held("d") or mobius.key_held("right") then x += speed * dt end
 
 	vy -= gravity * dt
 	local y = p.y + vy * dt
@@ -30,7 +30,7 @@ function script.update(obj, dt: number)
 		vy = 0
 		on_ground = true
 	end
-	if on_ground and (wrath.key_pressed("space") or wrath.key_pressed("w") or wrath.key_pressed("up")) then
+	if on_ground and (mobius.key_pressed("space") or mobius.key_pressed("w") or mobius.key_pressed("up")) then
 		vy = jump
 	end
 	if y < -20 then -- fell off: start again

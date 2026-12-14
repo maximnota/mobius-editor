@@ -2,19 +2,34 @@
 //! wedge, cylinder), which Roblox places use a lot, and rounded boxes ("roundbox", and the
 //! rounder "softbox") for the default character. All of them fit the -0.5..0.5 box.
 
-use glam::{Vec2, Vec3};
-use wrath_game_engine::{MeshSource, Vertex};
+#[cfg(not(mobius_server))]
+use glam::Vec2;
+use glam::Vec3;
+#[cfg(not(mobius_server))]
+use mobius_game_engine::{MeshSource, Vertex};
 
 fn normalise(name: &str) -> String {
     name.chars().filter(|c| !matches!(c, ' ' | '_' | '-')).flat_map(char::to_lowercase).collect()
 }
 
 /// Whether `name` is a built-in shape of either kind.
+#[cfg(not(mobius_server))]
 pub fn known(name: &str) -> bool {
     mesh(name).is_some()
 }
 
+/// Whether `name` is a built-in shape (a server knows the names, not the meshes).
+#[cfg(mobius_server)]
+pub fn known(name: &str) -> bool {
+    NAMES.contains(&normalise(name).as_str())
+}
+
+/// Every built-in shape's name (normalised).
+#[cfg(any(mobius_server, test))]
+pub const NAMES: [&str; 15] = ["cube", "plane", "sphere", "pyramid", "circle", "triangle", "quad", "mobius", "wedge", "cornerwedge", "cylinder", "roundbox", "softbox", "pillar", "head"];
+
 /// The mesh for a built-in shape name ("cube", "Wedge", "corner_wedge"...).
+#[cfg(not(mobius_server))]
 pub fn mesh(name: &str) -> Option<MeshSource<'static>> {
     if let Some(primitive) = crate::names::primitive(name) {
         return Some(MeshSource::Primitive(primitive));
@@ -25,18 +40,23 @@ pub fn mesh(name: &str) -> Option<MeshSource<'static>> {
         "cylinder" => cylinder(32),
         "roundbox" => rounded_box(0.14),
         "softbox" => rounded_box(0.3),
+        "pillar" => turned(&[(0.0, 0.5), (0.5, 0.5), (0.5, -0.5), (0.0, -0.5)], 32, false),
+        "head" => turned(&[(0.0, 0.5), (0.3, 0.5), (0.42, 0.45), (0.48, 0.36), (0.5, 0.25), (0.5, -0.25), (0.48, -0.36), (0.42, -0.45), (0.3, -0.5), (0.0, -0.5)], 32, true),
+        name if name.starts_with("truss") => truss(name),
         _ => return None,
     };
     Some(MeshSource::Custom(vertices, indices))
 }
 
 /// Collects triangles, turning each one so it faces the way its normals point.
+#[cfg(not(mobius_server))]
 #[derive(Default)]
 struct Builder {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
 }
 
+#[cfg(not(mobius_server))]
 impl Builder {
     fn triangle(&mut self, points: [Vec3; 3], normals: [Vec3; 3]) {
         let facing = (points[1] - points[0]).cross(points[2] - points[0]);
@@ -67,6 +87,7 @@ impl Builder {
 }
 
 /// Texture coordinates from the two axes the face lies mostly along.
+#[cfg(not(mobius_server))]
 fn planar_uv(p: Vec3, normal: Vec3) -> Vec2 {
     let a = normal.abs();
     let uv = if a.x >= a.y && a.x >= a.z {
@@ -80,6 +101,7 @@ fn planar_uv(p: Vec3, normal: Vec3) -> Vec2 {
 }
 
 /// Roblox's wedge: a full bottom and back (+Z), sloping down to the front (-Z).
+#[cfg(not(mobius_server))]
 fn wedge() -> (Vec<Vertex>, Vec<u32>) {
     let h = 0.5;
     let (a, b, c, d) = (Vec3::new(-h, -h, -h), Vec3::new(h, -h, -h), Vec3::new(h, -h, h), Vec3::new(-h, -h, h));
@@ -95,6 +117,7 @@ fn wedge() -> (Vec<Vertex>, Vec<u32>) {
 }
 
 /// Roblox's corner wedge: a square bottom rising to a point above its right front corner.
+#[cfg(not(mobius_server))]
 fn corner_wedge() -> (Vec<Vertex>, Vec<u32>) {
     let h = 0.5;
     let (a, b, c, d) = (Vec3::new(-h, -h, -h), Vec3::new(h, -h, -h), Vec3::new(h, -h, h), Vec3::new(-h, -h, h));
@@ -110,6 +133,7 @@ fn corner_wedge() -> (Vec<Vertex>, Vec<u32>) {
 }
 
 /// A cylinder lying along X, like Roblox's: length 1, diameter 1.
+#[cfg(not(mobius_server))]
 fn cylinder(segments: u32) -> (Vec<Vertex>, Vec<u32>) {
     use std::f32::consts::TAU;
     let ring = |i: u32| {
@@ -129,8 +153,95 @@ fn cylinder(segments: u32) -> (Vec<Vertex>, Vec<u32>) {
     m.finish()
 }
 
+/// An outline (distance from the middle, height) turned round the Y axis, its corners smoothed
+/// over or sharp.
+#[cfg(not(mobius_server))]
+fn turned(outline: &[(f32, f32)], segments: u32, smooth: bool) -> (Vec<Vertex>, Vec<u32>) {
+    use std::f32::consts::TAU;
+    let out = |a: (f32, f32), b: (f32, f32)| Vec2::new(a.1 - b.1, b.0 - a.0).normalize_or_zero();
+    let sides: Vec<Vec2> = outline.windows(2).map(|w| out(w[0], w[1])).collect();
+    let corner = |i: usize| (sides[i.saturating_sub(1)] + sides[i.min(sides.len() - 1)]).normalize_or_zero();
+    let mut m = Builder::default();
+    for s in 0..segments {
+        let [a, b] = [s, s + 1].map(|s| (s as f32 / segments as f32 * TAU).sin_cos());
+        let at = |(x, y): (f32, f32), (sin, cos): (f32, f32)| Vec3::new(x * cos, y, x * sin);
+        for (i, &side) in sides.iter().enumerate() {
+            let (top, bottom) = (outline[i], outline[i + 1]);
+            let (n0, n1) = if smooth { (corner(i), corner(i + 1)) } else { (side, side) };
+            let n = |n: Vec2, t| at((n.x, n.y), t);
+            m.triangle([at(top, a), at(bottom, a), at(bottom, b)], [n(n0, a), n(n1, a), n(n1, b)]);
+            m.triangle([at(top, a), at(bottom, b), at(top, b)], [n(n0, a), n(n1, b), n(n0, b)]);
+        }
+    }
+    m.finish()
+}
+
+/// A TrussPart's shape, which goes by how many 2-stud sections it has each way.
+pub fn truss_name(size: Vec3) -> String {
+    let n = (size / 2.0).round().max(Vec3::ONE).min(Vec3::splat(64.0)).as_uvec3();
+    format!("truss {}x{}x{}", n.x, n.y, n.z)
+}
+
+/// Bars along the edges of every section, and one slanting across each of its outer sides.
+#[cfg(not(mobius_server))]
+fn truss(name: &str) -> (Vec<Vertex>, Vec<u32>) {
+    let mut counts = name.trim_start_matches("truss").split('x').map(|n| n.parse::<u32>().unwrap_or(1).clamp(1, 64));
+    let n = [0; 3].map(|_| counts.next().unwrap_or(1));
+    let cells = Vec3::from(n.map(|n| n as f32));
+    let mut m = Builder::default();
+    //a square bar from one point to another, in sections
+    let mut bar = |from: Vec3, to: Vec3, width: f32| {
+        let along = (to - from).normalize();
+        let (u, v) = along.any_orthonormal_pair();
+        let at = |end: Vec3, (a, b): (f32, f32)| (end + (u * a + v * b) * width) / cells - 0.5;
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        for i in 0..4 {
+            let (c, d) = (corners[i], corners[(i + 1) % 4]);
+            m.face(&[at(from, c), at(from, d), at(to, d), at(to, c)], (from + to) / 2.0 / cells - 0.5);
+        }
+    };
+    let long = (0..3).max_by_key(|&i| n[i]).unwrap_or(1);
+    let (p, q) = ((long + 1) % 3, (long + 2) % 3);
+    let point = |l: f32, a: f32, b: f32| {
+        let mut v = Vec3::ZERO;
+        v[long] = l;
+        v[p] = a;
+        v[q] = b;
+        v
+    };
+    let edge = 0.08;
+    let (length, wide, deep) = (cells[long], cells[p], cells[q]);
+    let ends = |size: f32| [edge, size - edge];
+    for a in ends(wide) {
+        for b in ends(deep) {
+            bar(point(0.0, a, b), point(length, a, b), edge);
+        }
+    }
+    for l in 0..=n[long] {
+        let l = (l as f32).clamp(edge, length - edge);
+        for a in ends(wide) {
+            bar(point(l, a, 0.0), point(l, a, deep), edge);
+        }
+        for b in ends(deep) {
+            bar(point(l, 0.0, b), point(l, wide, b), edge);
+        }
+    }
+    for l in 0..n[long] {
+        let (l, turn) = (l as f32, l % 2 == 1);
+        let (from, to) = if turn { (l + 1.0, l) } else { (l, l + 1.0) };
+        for a in ends(wide) {
+            bar(point(from, a, edge), point(to, a, deep - edge), edge * 0.6);
+        }
+        for b in ends(deep) {
+            bar(point(from, edge, b), point(to, wide - edge, b), edge * 0.6);
+        }
+    }
+    m.finish()
+}
+
 /// A box with its edges and corners rounded off by `radius`: each face is a grid, flat in
 /// the middle, whose outer rows bend round onto the next face.
+#[cfg(not(mobius_server))]
 fn rounded_box(radius: f32) -> (Vec<Vertex>, Vec<u32>) {
     use std::f32::consts::FRAC_PI_2;
     let inner = 0.5 - radius;
@@ -170,6 +281,26 @@ fn rounded_box(radius: f32) -> (Vec<Vertex>, Vec<u32>) {
     m.finish()
 }
 
+/// The "cube" shape's triangles.
+pub fn cube() -> Vec<[Vec3; 3]> {
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for side in [-0.5f32, 0.5] {
+            let corner = |u: f32, v: f32| {
+                let mut p = Vec3::ZERO;
+                p[axis] = side;
+                //(turned over on the near side, so it faces out)
+                p[(axis + 1) % 3] = u * side.signum();
+                p[(axis + 2) % 3] = v;
+                p
+            };
+            let [a, b, c, d] = [corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)];
+            out.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    out
+}
+
 /// The corners of a built-in shape that's a convex polyhedron, for collisions (None for the
 /// round ones, which physics has exact shapes for).
 pub fn corners(name: &str) -> Option<Vec<Vec3>> {
@@ -177,11 +308,23 @@ pub fn corners(name: &str) -> Option<Vec<Vec3>> {
     let bottom = [Vec3::new(-h, -h, -h), Vec3::new(h, -h, -h), Vec3::new(h, -h, h), Vec3::new(-h, -h, h)];
     let mut points = bottom.to_vec();
     match normalise(name).as_str() {
-        "cube" | "roundbox" | "softbox" => points.extend(bottom.map(|p| p + Vec3::Y)),
+        "cube" | "roundbox" | "softbox" | "head" | "pillar" => points.extend(bottom.map(|p| p + Vec3::Y)),
         "wedge" => points.extend([Vec3::new(-h, h, h), Vec3::new(h, h, h)]),
         "cornerwedge" => points.push(Vec3::new(h, h, -h)),
         "pyramid" => points.push(Vec3::new(0.0, h, 0.0)),
+        name if name.starts_with("truss") => points.extend(bottom.map(|p| p + Vec3::Y)),
         _ => return None,
     }
     Some(points)
+}
+
+#[cfg(all(test, not(mobius_server)))]
+mod tests {
+    #[test]
+    fn the_servers_list_of_names_is_every_shape() {
+        for name in super::NAMES {
+            assert!(super::mesh(name).is_some(), "{name} has no mesh");
+        }
+        assert!(super::mesh("teapot").is_none());
+    }
 }

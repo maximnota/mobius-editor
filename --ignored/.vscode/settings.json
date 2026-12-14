@@ -1,0 +1,7 @@
+{
+    "luau-lsp.types.definitionFiles": [".wrath/types/wrath.d.luau"],
+    "luau-lsp.platform.type": "standard",
+    "luau-lsp.sourcemap.enabled": false,
+    "python.analysis.stubPath": ".wrath/types",
+    "files.exclude": { "build": true, ".wrath/rust_scripts/target": true }
+}

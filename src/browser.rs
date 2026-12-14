@@ -1,13 +1,16 @@
-//! The Project panel, like Unity's: folders on the left, the open folder's files as tiles on the
-//! right. Double-click to open, right-click for more, drag files onto objects or the view.
+//! The Asset Manager: the open folder's files as tiles. Double-click to open, right-click for
+//! more, drag files onto objects or the view.
 
 use std::path::Path;
 
 use glam::{Vec2, Vec4};
-use wrath_game_engine::{MouseButton, Rect};
+use mobius_game_engine::{Key, MouseButton, Rect};
 
-use crate::editor::Editor;
-use crate::scripting::Language;
+use crate::editor::{Editor, Window};
+use crate::files::{free_name, numbered};
+use crate::icons::{self, Icon};
+use crate::panels::{ask, panel};
+use crate::scripting::{Language, Level};
 use crate::ui::{id, theme, Ui, ROW};
 
 #[derive(Default)]
@@ -17,24 +20,11 @@ pub struct Browser {
     pub search: String,
     /// A file being renamed: (its path, the new name being typed).
     renaming: Option<(String, String)>,
-    /// A file or folder waiting for "Move to Trash?".
-    pub deleting: Option<String>,
     /// A file being dragged: (path, where the drag started, has it moved far enough).
     pub drag: Option<(String, Vec2, bool)>,
     /// What the menu that's open is about: a file, or None for the folder itself.
     menu_target: Option<String>,
-    selected: Option<String>,
-    tile: f32,
-}
-
-impl Browser {
-    pub fn selected_path(&self) -> Option<String> {
-        self.selected.clone()
-    }
-
-    pub fn selected_set(&mut self, path: &str) {
-        self.selected = Some(path.to_string());
-    }
+    pub selected: Option<String>,
 }
 
 pub fn parent(path: &str) -> &str {
@@ -45,7 +35,7 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path)
 }
 
-fn join(folder: &str, name: &str) -> String {
+pub fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
 }
 
@@ -66,63 +56,27 @@ pub fn kind(file: &str) -> (&'static str, Vec4) {
     }
 }
 
-pub fn draw(ed: &mut Editor, ui: &mut Ui, header: Rect, body: Rect) {
-    if ed.browser.tile == 0.0 {
-        ed.browser.tile = 84.0;
-    }
+pub fn draw(ed: &mut Editor, ui: &mut Ui, r: Rect) {
+    let body = panel(ui, r, "Asset Manager", &mut ed.layout.assets);
+    ed.browser_hovered = r.contains(ui.mouse);
     if !ed.browser.folder.is_empty() && !ed.folders.contains(&ed.browser.folder) {
         ed.browser.folder.clear();
     }
-
-    // search, top right of the panel
-    let search = Rect::new(header.x + header.w - 210.0, header.y + 4.0, 200.0, header.h - 8.0);
-    let mut text = ed.browser.search.clone();
-    ui.text_field(id("browser-search"), search, &mut text);
-    if text.is_empty() && !ui.s.typing() {
-        ui.label(Rect::new(search.x + 6.0, search.y, search.w, search.h), theme::TEXT_DIM, "Search");
+    let (bar, body) = body.cut_top(ROW + 8.0);
+    let (search, add) = bar.shrink(4.0).cut_left(bar.w - 34.0);
+    ui.search_field(id("browser-search"), search, &mut ed.browser.search, "Search the project's files");
+    let add = Rect::new(add.x + 4.0, add.y, add.h, add.h);
+    if ui.button(id("browser-add"), add, "+") {
+        open_folder_menu(ui, add);
     }
-    ed.browser.search = text;
-
-    let (tree, files) = body.cut_left(180.0);
-    folder_tree(ed, ui, tree);
-    ui.rect(Rect::new(files.x, files.y + 4.0, 1.0, files.h - 8.0), theme::BORDER);
-    file_tiles(ed, ui, Rect::new(files.x + 1.0, files.y, files.w - 1.0, files.h));
+    ui.tooltip(add, "Make a folder, scene or script here");
+    file_tiles(ed, ui, body);
     menus(ed, ui);
     drag_ghost(ed, ui);
 }
 
-fn folder_tree(ed: &mut Editor, ui: &mut Ui, r: Rect) {
-    let scroll = id("browser-tree");
-    let offset = ui.begin_scroll(scroll, r);
-    let mut y = r.y + 4.0 - offset;
-    let mut rows: Vec<(String, usize)> = vec![(String::new(), 0)];
-    rows.extend(ed.folders.iter().map(|f| (f.clone(), f.matches('/').count() + 1)));
-    for (folder, depth) in &rows {
-        let row = Rect::new(r.x + 4.0, y, r.w - 8.0, ROW);
-        y += ROW;
-        let name = if folder.is_empty() { ed.settings.name.clone() } else { file_name(folder).to_string() };
-        let selected = ed.browser.folder == *folder;
-        if ui.selectable(id(("folder", folder)), row, "", selected, 0.0) {
-            ed.browser.folder = folder.clone();
-            ed.browser.search.clear();
-        }
-        let x = row.x + 6.0 + *depth as f32 * 12.0;
-        folder_icon(ui, Rect::new(x, row.y + 5.0, 14.0, 11.0));
-        ui.label(Rect::new(x + 20.0, row.y, row.w - (x - row.x) - 20.0, row.h), theme::TEXT, &name);
-        if ui.right_clicked(row) {
-            ed.browser.folder = folder.clone();
-            ed.browser.menu_target = None;
-            open_folder_menu(ui);
-        }
-        drop_target(ed, ui, row, folder);
-    }
-    ui.end_scroll(scroll, r, rows.len() as f32 * ROW + 8.0);
-}
-
 fn folder_icon(ui: &mut Ui, r: Rect) {
-    let color = Vec4::new(0.9, 0.75, 0.35, 1.0);
-    ui.e.ui_rounded_rect(Rect::new(r.x, r.y, r.w * 0.45, r.h * 0.4), 1.5, color);
-    ui.e.ui_rounded_rect(Rect::new(r.x, r.y + r.h * 0.2, r.w, r.h * 0.8), 2.0, color);
+    icons::draw(ui, Icon::Folder, r, icons::tint(Icon::Folder));
 }
 
 /// Dropping a dragged file on a folder moves it there.
@@ -162,6 +116,7 @@ fn file_tiles(ed: &mut Editor, ui: &mut Ui, r: Rect) {
             ed.browser.folder = folder.clone();
         }
         ui.text(Vec2::new(x, crumbs.y + 5.0), if i + 1 == parts.len() { theme::TEXT } else { theme::TEXT_DIM }, name);
+        drop_target(ed, ui, b, folder);
         x += w + 4.0;
     }
 
@@ -176,8 +131,8 @@ fn file_tiles(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         items.extend(ed.files.iter().filter(|f| file_name(f).to_lowercase().contains(&search)).map(|f| (f.clone(), false)));
     }
 
-    let tile = ed.browser.tile;
-    let cell = Vec2::new(tile + 12.0, tile + 34.0);
+    let tile = 72.0;
+    let cell = Vec2::new(tile + 12.0, tile + 22.0);
     let columns = ((area.w - 12.0) / cell.x).floor().max(1.0) as usize;
     let scroll = id("browser-files");
     let offset = ui.begin_scroll(scroll, area);
@@ -211,18 +166,14 @@ fn file_tiles(ed: &mut Editor, ui: &mut Ui, r: Rect) {
         let name_r = Rect::new(t.x + 2.0, icon.y + icon.h + 4.0, t.w - 4.0, ROW);
         let renaming = ed.browser.renaming.as_ref().is_some_and(|(p, _)| p == path);
         if renaming {
-            let mut name = ed.browser.renaming.as_ref().unwrap().1.clone();
-            let field = id(("rename", path));
-            ui.text_field(field, name_r, &mut name);
-            if !ui.s.typing() {
-                // committed (Return / click away) or cancelled (Escape gives back the old name)
-                let to = join(parent(path), name.trim());
-                if !name.trim().is_empty() && to != *path {
-                    ed.rename_path(path, &to);
-                }
-                ed.browser.renaming = None;
-            } else if let Some(r) = &mut ed.browser.renaming {
-                r.1 = name;
+            let (_, mut name) = ed.browser.renaming.take().unwrap();
+            ui.text_field(id(("rename", path)), name_r, &mut name);
+            // Return or a click away ends it, and so does Escape, which gives back the old name
+            let to = join(parent(path), name.trim());
+            if ui.s.typing() {
+                ed.browser.renaming = Some((path.clone(), name));
+            } else if !name.trim().is_empty() && to != *path {
+                ed.rename_path(path, &to);
             }
         } else {
             ui.label_centered(name_r, theme::TEXT, file_name(path));
@@ -262,17 +213,14 @@ fn file_tiles(ed: &mut Editor, ui: &mut Ui, r: Rect) {
     // the empty space: right-click to make things, click to deselect
     if ui.right_clicked(area) && !hovered_any {
         ed.browser.menu_target = None;
-        open_folder_menu(ui);
+        open_folder_menu(ui, Rect::new(ui.mouse.x, ui.mouse.y, 0.0, 0.0));
     }
     if ui.pressed(area) && !hovered_any {
         ed.browser.selected = None;
     }
-    // F2 / Return renames the selected file, Delete trashes it
-    if !ui.s.typing() && ed.browser.renaming.is_none() && area.contains(ui.mouse) {
-        if let Some(sel) = ed.browser.selected.clone() {
-            if ui.e.key_pressed(wrath_game_engine::Key::F2) {
-                start_rename(ed, ui, &sel);
-            }
+    if !ui.s.typing() && area.contains(ui.mouse) && ui.e.key_pressed(Key::F2) {
+        if let Some(selected) = ed.browser.selected.clone() {
+            start_rename(ed, ui, &selected);
         }
     }
 }
@@ -285,9 +233,9 @@ fn file_icon(ui: &mut Ui, r: Rect, path: &str) {
     ui.label_centered(page, color, tag);
 }
 
-fn open_folder_menu(ui: &mut Ui) {
+fn open_folder_menu(ui: &mut Ui, under: Rect) {
     let items = ["New Folder", "New Scene", "New Luau Script", "New Python Script", "New Rust Script", "Show in Finder", "Refresh"];
-    ui.open_menu(id("folder-menu"), Rect::new(ui.mouse.x, ui.mouse.y, 0.0, 0.0), items.map(String::from).to_vec(), 170.0);
+    ui.open_menu(id("folder-menu"), under, items.map(String::from).to_vec(), 170.0);
 }
 
 fn start_rename(ed: &mut Editor, ui: &mut Ui, path: &str) {
@@ -301,14 +249,7 @@ fn menus(ed: &mut Editor, ui: &mut Ui) {
         let folder = ed.browser.folder.clone();
         match i {
             0 => {
-                let mut n = 1;
-                let name = loop {
-                    let name = if n == 1 { "New Folder".to_string() } else { format!("New Folder {n}") };
-                    if !ed.project.join(join(&folder, &name)).exists() {
-                        break name;
-                    }
-                    n += 1;
-                };
+                let name = free_name(&ed.project.join(&folder), numbered("New Folder", ""));
                 let rel = join(&folder, &name);
                 match std::fs::create_dir_all(ed.project.join(&rel)) {
                     Ok(()) => {
@@ -316,7 +257,7 @@ fn menus(ed: &mut Editor, ui: &mut Ui) {
                         ed.browser.selected = Some(rel.clone());
                         start_rename(ed, ui, &rel);
                     }
-                    Err(e) => ed.log(crate::scripting::Level::Error, format!("Couldn't make the folder: {e}")),
+                    Err(e) => ed.log(Level::Error, format!("Couldn't make the folder: {e}")),
                 }
             }
             1 => {
@@ -327,14 +268,14 @@ fn menus(ed: &mut Editor, ui: &mut Ui) {
             }
             2..=4 => {
                 let language = [Language::Luau, Language::Python, Language::Rust][i - 2];
-                if let Some(rel) = ed.new_script_in(language, "script", &folder) {
+                if let Some(rel) = ed.new_script_in(language, "script", &folder, language.template()) {
                     ed.browser.selected = Some(rel.clone());
                     start_rename(ed, ui, &rel);
                 }
             }
             5 => {
-                if let Err(e) = crate::editor::open_with_system(&ed.project.join(&folder)) {
-                    ed.log(crate::scripting::Level::Error, e);
+                if let Err(e) = crate::files::open_with_system(&ed.project.join(&folder)) {
+                    ed.log(Level::Error, e);
                 }
             }
             _ => ed.refresh_files(),
@@ -352,7 +293,7 @@ fn menus(ed: &mut Editor, ui: &mut Ui) {
             }
             1 => start_rename(ed, ui, &path),
             2 => ed.duplicate_path(&path),
-            3 => ed.browser.deleting = Some(path),
+            3 => ed.window = Some(Window::Trash(path)),
             _ => reveal(&ed.project.join(&path)),
         }
     }
@@ -378,7 +319,7 @@ pub fn open_or_assign(ed: &mut Editor, file: &str) {
     let lower = file.to_lowercase();
     if lower.ends_with(".png") || lower.ends_with(".obj") {
         let Some(e) = ed.selected.and_then(|s| ed.scene.get_mut(s)) else {
-            ed.log(crate::scripting::Level::Warning, format!("Select an object first to give it {file}, or drag it into the view"));
+            ed.log(Level::Warning, format!("Select an object first to give it {file}, or drag it into the view"));
             return;
         };
         if lower.ends_with(".png") {
@@ -404,21 +345,14 @@ fn drag_ghost(ed: &mut Editor, ui: &mut Ui) {
     }
 }
 
-/// "Move to Trash?" for the file or folder waiting in `deleting`.
-pub fn confirm_delete(ed: &mut Editor, ui: &mut Ui, window: Rect) {
-    let Some(path) = ed.browser.deleting.clone() else { return };
-    ui.rect(window, Vec4::new(0.0, 0.0, 0.0, 0.5));
-    let r = Rect::new(window.x + (window.w - 440.0) / 2.0, window.y + (window.h - 140.0) / 2.0, 440.0, 140.0);
-    ui.e.ui_rounded_rect(r, 8.0, theme::PANEL);
-    ui.label(Rect::new(r.x + 20.0, r.y + 18.0, r.w - 40.0, ROW), theme::TEXT, &format!("Move {} to the Trash?", file_name(&path)));
-    ui.label(Rect::new(r.x + 20.0, r.y + 42.0, r.w - 40.0, ROW), theme::TEXT_DIM, "You can get it back from the Trash.");
-    let y = r.y + r.h - 46.0;
-    let w = (r.w - 52.0) / 2.0;
-    if ui.button_colored(id("trash-yes"), Rect::new(r.x + 20.0, y, w, 30.0), "Move to Trash", Some(theme::RED.with_w(1.0) * 0.8)) {
-        ed.trash_path(&path);
-        ed.browser.deleting = None;
-    }
-    if ui.button(id("trash-no"), Rect::new(r.x + 32.0 + w, y, w, 30.0), "Cancel") || ui.e.key_pressed(wrath_game_engine::Key::ESCAPE) {
-        ed.browser.deleting = None;
+/// "Move to Trash?", for a file or folder.
+pub fn confirm_delete(ed: &mut Editor, ui: &mut Ui, path: String) {
+    let question = format!("Move {} to the Trash?", file_name(&path));
+    let answer = ask(ui, "Delete", [&question, "You can get it back from the Trash."], &["Move to Trash", "Cancel"], theme::RED * 0.8);
+    if let Some(answer) = answer {
+        ed.window = None;
+        if answer == 0 {
+            ed.trash_path(&path);
+        }
     }
 }

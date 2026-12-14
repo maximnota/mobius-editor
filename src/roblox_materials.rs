@@ -1,8 +1,7 @@
-#![cfg_attr(not(feature = "roblox-import"), allow(dead_code))]
-//! Textures for Roblox's part materials (Wood, Brick, Grass...), made here from noise rather than
-//! copied from Roblox. Each is a tileable grey detail texture that the part's own colour tints
-//! (as in Roblox), and a normal map for its bumps. They're written into the project once, at import.
-use std::f32::consts::TAU;
+//! Textures for Roblox's part materials (Wood, Brick, Grass...): photos, and a few made here from
+//! noise, never copied from Roblox. Each is a tileable grey detail texture that the part's own
+//! colour tints (as in Roblox), and a normal map for its bumps. They're written into the project
+//! once, at import.
 use std::path::Path;
 
 use crate::scene::{Entity, Material, Shading};
@@ -10,42 +9,17 @@ use crate::scene::{Entity, Material, Shading};
 /// Pixels on a side.
 const SIZE: usize = 256;
 
-/// How a material looks: its texture repeats every `tile` studs.
-pub struct Look {
-    pub tile: f32,
-    /// How bumpy the normal map is.
-    bump: f32,
-}
-
-/// The materials that get a texture (plain ones like SmoothPlastic, Neon and Glass don't).
-pub fn look(material: &str) -> Option<Look> {
-    let (tile, bump) = match material {
-        "Wood" => (6.0, 1.5),
-        "WoodPlanks" => (8.0, 3.0),
-        "Brick" => (4.0, 4.0),
-        "Cobblestone" => (8.0, 5.0),
-        "Pebble" => (4.0, 4.0),
-        "Concrete" => (8.0, 2.0),
-        "Slate" => (8.0, 3.0),
-        "Granite" => (6.0, 1.5),
-        "Marble" => (8.0, 0.5),
-        "Grass" => (6.0, 2.5),
-        "Sand" => (8.0, 2.0),
-        "Fabric" => (2.0, 3.0),
-        "Metal" => (4.0, 0.8),
-        "DiamondPlate" => (4.0, 4.0),
-        "CorrodedMetal" => (8.0, 2.5),
-        "Foil" => (4.0, 2.5),
-        "Ice" => (8.0, 1.0),
-        //these have only a photo texture (see `photo`), no made-up one
-        "Rock" => (8.0, 3.0),
-        "Pavement" => (8.0, 2.0),
-        "CrackedLava" => (8.0, 3.0),
-        "Snow" => (8.0, 1.0),
-        "LeafyGrass" => (6.0, 2.5),
+/// How many studs a material's texture covers before it repeats, for the materials that get one
+/// (plain ones like SmoothPlastic, Neon and Glass don't).
+pub fn tile(material: &str) -> Option<f32> {
+    Some(match material {
+        "Fabric" => 2.0,
+        "Brick" | "Pebble" | "Metal" | "DiamondPlate" | "Foil" => 4.0,
+        "Wood" | "Granite" | "Grass" | "LeafyGrass" => 6.0,
+        "WoodPlanks" | "Cobblestone" | "Concrete" | "Slate" | "Marble" | "Sand" | "CorrodedMetal" | "Ice" | "Rock" | "Pavement"
+        | "CrackedLava" | "Snow" | "Asphalt" | "Salt" | "Ground" | "Mud" | "Sandstone" | "Basalt" | "Limestone" | "Glacier" => 8.0,
         _ => return None,
-    };
-    Some(Look { tile, bump })
+    })
 }
 
 /// How shiny or metal each material is.
@@ -68,12 +42,12 @@ fn surface(material: &str) -> Material {
 pub fn apply(e: &mut Entity, material: &str, project: &Path) {
     e.material = surface(material);
     e.texture = None;
-    if let Some(look) = look(material) {
+    if let Some(tile) = tile(material) {
         let (texture, normal) = paths(material);
         if project.join(&texture).exists() {
             e.texture = Some(texture);
             e.material.normal_map = Some(normal);
-            e.material.tile = look.tile;
+            e.material.tile = tile;
         }
     }
 }
@@ -83,40 +57,42 @@ pub fn paths(material: &str) -> (String, String) {
     (format!("Roblox/Materials/{material}.png"), format!("Roblox/Materials/{material}_normal.png"))
 }
 
+/// A picture's average colour (0..1).
+pub fn average_color(path: &Path) -> Option<glam::Vec3> {
+    let (_, _, pixels) = decode_rgba(&std::fs::read(path).ok()?).ok()?;
+    let sum = pixels.chunks_exact(4).fold(glam::Vec3::ZERO, |sum, p| sum + glam::Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0);
+    Some(sum / (pixels.len() / 4).max(1) as f32)
+}
+
 /// Writes the material's two textures into the project, if they aren't there already.
 pub fn write(project: &Path, material: &str) -> Result<(), String> {
-    let Some(look) = look(material) else { return Ok(()) };
+    if tile(material).is_none() {
+        return Ok(());
+    }
     let (color_path, normal_path) = paths(material);
     let (color_path, normal_path) = (project.join(color_path), project.join(normal_path));
     if color_path.exists() && normal_path.exists() {
         return Ok(());
     }
-    if let Some(dir) = color_path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     if let Some((color, normal)) = photo(material) {
         let (w, h, grey) = grey_detail(color)?;
-        save_png_sized(&color_path, &grey, w, h)?;
+        save_png(&color_path, &grey, w, h)?;
         let (w, h, normal) = decode_rgba(normal)?;
-        return save_png_sized(&normal_path, &normal, w, h);
+        return save_png(&normal_path, &normal, w, h);
     }
-    if matches!(material, "Rock" | "Pavement" | "CrackedLava" | "Snow" | "LeafyGrass") {
-        return Ok(()); //photo-only materials, in a build without the photos
-    }
-    let (shade, height) = generate(material);
+    let Some((shade, height, bump)) = generate(material) else { return Ok(()) };
     let grey: Vec<u8> = shade.iter().flat_map(|&v| {
         let v = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [v, v, v, 255]
     }).collect();
-    save_png(&color_path, &grey)?;
-    save_png(&normal_path, &normal_map(&height, look.bump))?;
-    Ok(())
+    save_png(&color_path, &grey, SIZE as u32, SIZE as u32)?;
+    save_png(&normal_path, &normal_map(&height, bump), SIZE as u32, SIZE as u32)
 }
 
 /// Real photo textures (CC0, from ambientCG; see assets/materials/LICENSE.txt) for the materials
 /// that have one: the colour picture and its normal map, as PNG bytes.
-#[cfg(feature = "roblox-import")]
-fn photo(material: &str) -> Option<(&'static [u8], &'static [u8])> {
+#[cfg(feature = "editor")]
+pub(crate) fn photo(material: &str) -> Option<(&'static [u8], &'static [u8])> {
     macro_rules! pair {
         ($name:literal) => {
             (
@@ -131,26 +107,26 @@ fn photo(material: &str) -> Option<(&'static [u8], &'static [u8])> {
         "Brick" => pair!("Bricks105"),
         "Concrete" => pair!("Concrete034"),
         "Grass" | "LeafyGrass" => pair!("Grass004"),
-        "Sand" => pair!("Ground054"),
-        "Snow" => pair!("Snow014"),
+        "Sand" | "Ground" | "Mud" => pair!("Ground054"),
+        "Snow" | "Salt" | "Glacier" => pair!("Snow014"),
         "Marble" => pair!("Marble012"),
-        "Slate" | "Rock" => pair!("Rock063"),
+        "Slate" | "Rock" | "Sandstone" | "Basalt" | "Limestone" => pair!("Rock063"),
+        "Asphalt" | "Pavement" => pair!("Asphalt033"),
         "Metal" => pair!("Metal063"),
         "Fabric" => pair!("Fabric086"),
-        "Pavement" => pair!("Asphalt033"),
         "CrackedLava" => pair!("Lava004"),
         "Foil" => pair!("Foil002"),
         _ => return None,
     })
 }
 
-#[cfg(not(feature = "roblox-import"))]
-fn photo(_material: &str) -> Option<(&'static [u8], &'static [u8])> {
+#[cfg(not(feature = "editor"))]
+pub(crate) fn photo(_material: &str) -> Option<(&'static [u8], &'static [u8])> {
     None
 }
 
 /// A PNG as RGBA bytes: (width, height, pixels).
-fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
@@ -183,11 +159,10 @@ fn grey_detail(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, grey))
 }
 
-fn save_png(path: &Path, rgba: &[u8]) -> Result<(), String> {
-    save_png_sized(path, rgba, SIZE as u32, SIZE as u32)
-}
-
-fn save_png_sized(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+pub fn save_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -277,56 +252,24 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// A material's shade (how light each texel is, around 0.85) and height (0..1).
-fn generate(material: &str) -> (Vec<f32>, Vec<f32>) {
-    let mut shade = vec![0.0; SIZE * SIZE];
-    let mut height = vec![0.0; SIZE * SIZE];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (u, v) = (x as f32 / SIZE as f32, y as f32 / SIZE as f32);
-            let (s, h) = texel(material, u, v);
-            shade[y * SIZE + x] = s;
-            height[y * SIZE + x] = h;
-        }
-    }
-    (shade, height)
-}
-
-/// Bricks or planks: rows of `per_row` blocks, every other row shifted by half a block. Returns
-/// how far inside the block the point is (0 at the gap) and the block's random id.
-fn blocks(u: f32, v: f32, rows: i32, per_row: i32, gap: f32, stagger: bool, seed: u32) -> (f32, f32) {
-    let row = (v * rows as f32).floor() as i32;
-    let shift = if stagger && row % 2 == 1 { 0.5 } else { hash(row, 0, seed + 9) * if stagger { 0.0 } else { 1.0 } };
-    let bx = u * per_row as f32 + shift;
-    let col = bx.floor() as i32;
-    let (fx, fy) = (bx - col as f32, v * rows as f32 - row as f32);
-    let w = per_row as f32 / rows as f32; //block width in rows' units, so the gap is even
-    let edge = (fx.min(1.0 - fx) * w).min(fy.min(1.0 - fy));
-    (smoothstep(0.0, gap, edge), hash(col.rem_euclid(per_row), row.rem_euclid(rows), seed))
+/// For a material with no photo: how light each texel is (around 0.85), how high (0..1), and how
+/// bumpy that makes its normal map.
+fn generate(material: &str) -> Option<(Vec<f32>, Vec<f32>, f32)> {
+    let bump = match material {
+        "Cobblestone" => 5.0,
+        "Pebble" | "DiamondPlate" => 4.0,
+        "CorrodedMetal" => 2.5,
+        "Granite" => 1.5,
+        "Ice" => 1.0,
+        _ => return None,
+    };
+    let at = |i: usize| ((i % SIZE) as f32 / SIZE as f32, (i / SIZE) as f32 / SIZE as f32);
+    let (shade, height) = (0..SIZE * SIZE).map(at).map(|(u, v)| texel(material, u, v)).unzip();
+    Some((shade, height, bump))
 }
 
 fn texel(material: &str, u: f32, v: f32) -> (f32, f32) {
     match material {
-        "Wood" => {
-            let warp = fbm(u, v, 2, 3, 1) * 3.0;
-            let rings = ((v * 14.0 + warp) * TAU).sin() * 0.5 + 0.5;
-            let grain = fbm(u, v, 64, 2, 2);
-            let s = 0.72 + rings * 0.18 + grain * 0.1;
-            (s, rings * 0.6 + grain * 0.4)
-        }
-        "WoodPlanks" => {
-            let (inside, id) = blocks(u, v, 4, 1, 0.04, false, 3);
-            let grain = ((v * 40.0 + fbm(u, v, 4, 3, 4) * 6.0 + id * 10.0) * TAU).sin() * 0.5 + 0.5;
-            let s = (0.68 + id * 0.2 + grain * 0.08) * (0.5 + 0.5 * inside);
-            (s, inside * (0.8 + grain * 0.2))
-        }
-        "Brick" => {
-            let (inside, id) = blocks(u, v, 4, 2, 0.06, true, 5);
-            let rough = fbm(u, v, 16, 3, 6);
-            let brick = 0.7 + id * 0.18 + rough * 0.1;
-            let mortar = 0.9 + rough * 0.06;
-            (mortar + (brick - mortar) * inside, inside * (0.85 + rough * 0.15))
-        }
         "Cobblestone" | "Pebble" => {
             let (period, seed) = if material == "Pebble" { (6, 7) } else { (4, 8) };
             let (d1, d2, id) = cells(u, v, period, seed);
@@ -336,49 +279,11 @@ fn texel(material: &str, u: f32, v: f32) -> (f32, f32) {
             let s = (0.66 + id * 0.24 + rough * 0.08) * (0.55 + 0.45 * edge);
             (s, edge * (0.6 * dome + 0.4) + rough * 0.05)
         }
-        "Concrete" => {
-            let n = fbm(u, v, 8, 5, 10);
-            let pits = smoothstep(0.78, 0.9, value(u, v, 64, 11));
-            (0.8 + n * 0.14 - pits * 0.12, n * 0.6 - pits * 0.4)
-        }
-        "Slate" => {
-            let layers = fbm(u, v, 3, 4, 12);
-            let steps = (layers * 6.0).fract();
-            let crack = 1.0 - smoothstep(0.0, 0.05, steps.min(1.0 - steps));
-            (0.7 + layers * 0.2 - crack * 0.1, layers * 0.8 - crack * 0.2)
-        }
         "Granite" => {
             let n = fbm(u, v, 32, 3, 13);
             let flecks = smoothstep(0.62, 0.7, value(u, v, 96, 14));
             let light = smoothstep(0.7, 0.75, value(u, v, 80, 15));
             (0.78 + n * 0.12 - flecks * 0.25 + light * 0.12, n)
-        }
-        "Marble" => {
-            let t = fbm(u, v, 3, 5, 16) * 7.0;
-            let vein = 1.0 - smoothstep(0.0, 0.12, ((u + v) * TAU + t).sin().abs());
-            (0.95 - vein * 0.22, 0.5 - vein * 0.1)
-        }
-        "Grass" => {
-            let blades = fbm(u * 1.0, v, 48, 3, 17);
-            let patches = fbm(u, v, 4, 3, 18);
-            (0.72 + blades * 0.2 + patches * 0.1, blades)
-        }
-        "Sand" => {
-            let ripple = ((v * 6.0 + fbm(u, v, 3, 3, 19) * 2.0) * TAU).sin() * 0.5 + 0.5;
-            let grain = value(u, v, 128, 20);
-            (0.82 + grain * 0.1 + ripple * 0.05, ripple * 0.5 + grain * 0.3)
-        }
-        "Fabric" => {
-            let threads = 32.0;
-            let wx = ((u * threads) * TAU).sin() * 0.5 + 0.5;
-            let wy = ((v * threads) * TAU).sin() * 0.5 + 0.5;
-            let over = if ((u * threads).floor() as i32 + (v * threads).floor() as i32) % 2 == 0 { wx } else { wy };
-            let fuzz = value(u, v, 128, 21);
-            (0.76 + over * 0.16 + fuzz * 0.06, over)
-        }
-        "Metal" => {
-            let brushed = fbm(u, v * 0.02 + u * 0.0, 64, 2, 22) * 0.6 + value(u * 0.05, v, 128, 23) * 0.4;
-            (0.85 + brushed * 0.1, brushed)
         }
         "DiamondPlate" => {
             //raised diamonds in a grid, alternating direction like tread plate
@@ -393,11 +298,6 @@ fn texel(material: &str, u: f32, v: f32) -> (f32, f32) {
             let rust = smoothstep(0.45, 0.65, fbm(u, v, 4, 5, 24));
             let pits = fbm(u, v, 32, 3, 25);
             (0.86 - rust * 0.28 + pits * 0.06, rust * 0.5 + pits * 0.5)
-        }
-        "Foil" => {
-            let (d1, d2, _) = cells(u, v, 10, 26);
-            let crease = smoothstep(0.0, 0.1, d2 - d1);
-            (0.85 + crease * 0.12, crease + d1 * 0.3)
         }
         "Ice" => {
             let (d1, d2, _) = cells(u, v, 3, 27);

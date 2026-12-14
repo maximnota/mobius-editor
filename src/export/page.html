@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name}</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            color: #ccc; font: 16px system-ui, sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">Loading {name}...</div>
+<script>
+  //not "status": that's the browser's own window.status, which is always text
+  var status_box = document.getElementById("status");
+  var canvas = document.getElementById("canvas");
+  canvas.addEventListener("click", function () { canvas.focus(); });
+  var Module = {
+    canvas: canvas,
+    print: function (text) { console.log(text); },
+    printErr: function (text) { console.error(text); },
+    setStatus: function (text) { if (Module.stuck) return; status_box.textContent = text; status_box.style.display = text ? "flex" : "none"; },
+    monitorRunDependencies: function (left) { if (left === 0) Module.setStatus(""); },
+  };
+  window.onerror = function () { Module.setStatus("Something went wrong; see the browser's console."); };
+  //browsers won't load a game's files from a page opened straight from the disk
+  if (location.protocol === "file:") {
+    Module.setStatus("Browsers can't run a web game opened as a file. In Mobius's Export window press "
+      + "Play in Browser, or upload this folder to a website (itch.io, GitHub Pages...).");
+    status_box.style.padding = "0 15%";
+    status_box.style.textAlign = "center";
+    Module.stuck = true; //keep this message up when loading then fails
+  }
+</script>
+<script src="game.data.js"></script>
+<script src="game.js"></script>
+</body>
+</html>

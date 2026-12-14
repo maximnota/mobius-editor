@@ -85,14 +85,66 @@ pub struct Material {
     pub pixel_art: bool,
     /// A normal map (project-relative path) for bumps.
     pub normal_map: Option<String>,
+    /// Pictures of how rough and how metal each spot is (PBR), in place of the numbers above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roughness_map: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metallic_map: Option<String>,
     /// Studs per repeat of the texture, laid onto each face so it tiles instead of stretching
     /// (Roblox's materials); 0 stretches it over each face.
     pub tile: f32,
+    /// A terrain (see `crate::terrain`): the texture and normal map are atlases of its ground
+    /// layers, blended by weights in the model's vertex colours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainLayers>,
+    /// Where two surfaces lie in exactly the same place, the one with the higher order shows
+    /// (instead of the two flickering). The Roblox importer sets it; 0 to 6.
+    #[serde(skip_serializing_if = "unordered")]
+    pub depth_order: u8,
+}
+
+fn unordered(order: &u8) -> bool {
+    *order == 0
+}
+
+/// A terrain's four ground layers (Unity's terrain layers): how they repeat and how rough they are.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerrainLayers {
+    /// The cell of the texture atlases each layer uses (counted from the bottom left, across
+    /// then up), and how many cells across the atlases are.
+    pub cells: [u32; 4],
+    pub grid: u32,
+    /// Studs per repeat of each layer's texture.
+    pub tiles: [f32; 4],
+    pub roughness: [f32; 4],
+    /// What the layers look like on cliffs, where that's something else.
+    #[serde(skip_serializing_if = "no_sides")]
+    pub sides: [Option<Side>; 4],
+    /// What each layer is ("Grass", "Rock"...), for the inspector.
+    pub names: [String; 4],
+}
+
+fn no_sides(sides: &[Option<Side>; 4]) -> bool {
+    sides.iter().all(|s| s.is_none())
+}
+
+/// A ground's look on steep slopes: its cell in the atlases, and studs per repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Side {
+    pub cell: u32,
+    pub tile: f32,
+}
+
+impl Default for TerrainLayers {
+    fn default() -> Self {
+        Self { cells: [0, 1, 2, 3], grid: 2, tiles: [8.0; 4], roughness: [0.9; 4], sides: [None; 4], names: Default::default() }
+    }
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Self { shading: Shading::Lit, metallic: 0.0, roughness: 0.5, shininess: 32.0, pixel_art: false, normal_map: None, tile: 0.0 }
+        Self { shading: Shading::Lit, metallic: 0.0, roughness: 0.5, shininess: 32.0, pixel_art: false, normal_map: None, roughness_map: None, metallic_map: None, tile: 0.0, terrain: None, depth_order: 0 }
     }
 }
 
@@ -115,11 +167,19 @@ pub struct Light {
     /// Spot lights: the full-brightness and fade-out cone angles, in degrees.
     pub inner_angle: f32,
     pub outer_angle: f32,
+    /// Spot lights: how wide and tall the glowing face is, in studs (Roblox's SurfaceLight); it
+    /// all shines, not just the middle. 0 = a lamp.
+    #[serde(skip_serializing_if = "no_panel")]
+    pub panel: [f32; 2],
+}
+
+fn no_panel(panel: &[f32; 2]) -> bool {
+    *panel == [0.0; 2]
 }
 
 impl Default for Light {
     fn default() -> Self {
-        Self { kind: LightKind::Point, color: Vec3::ONE, intensity: 1.0, range: 10.0, shadows: false, inner_angle: 15.0, outer_angle: 22.0 }
+        Self { kind: LightKind::Point, color: Vec3::ONE, intensity: 1.0, range: 10.0, shadows: false, inner_angle: 15.0, outer_angle: 22.0, panel: [0.0; 2] }
     }
 }
 
@@ -161,7 +221,7 @@ pub struct Entity {
     pub roblox: Option<RobloxData>,
 }
 
-/// The Roblox side of an imported instance: the things a Wrath entity has no field for.
+/// The Roblox side of an imported instance: the things a Mobius entity has no field for.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RobloxData {
@@ -182,6 +242,9 @@ pub struct RobloxData {
     /// The part's real size in studs (a ball or cylinder's scale can differ from it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Vec3>,
+    /// The old-style mesh inside it that changes how it looks, not what's solid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshLook>,
     /// MeshPart, SpecialMesh and Decal asset ids ("rbxassetid://...").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
@@ -193,7 +256,7 @@ pub struct RobloxData {
     /// CollectionService tags.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// Properties scripts can read that Wrath has no field for (a StringValue's Value, an
+    /// Properties scripts can read that Mobius has no field for (a StringValue's Value, an
     /// Animation's AnimationId...). Plain values as they are; others as {"t": type, "v": ...}.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub props: std::collections::BTreeMap<String, serde_json::Value>,
@@ -202,12 +265,67 @@ pub struct RobloxData {
     pub attributes: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// A SpecialMesh, BlockMesh or CylinderMesh: its part shows another shape than it has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshLook {
+    /// The part's own shape ("cube"...), which is what's solid.
+    pub solid: String,
+    pub scale: Vec3,
+    /// How far from the middle of the part it's drawn, in studs.
+    pub offset: Vec3,
+    /// A mesh file has its own size; the others are as big as their part.
+    pub file: Option<Vec3>,
+}
+
+impl MeshLook {
+    /// How big it's drawn, in a part this big.
+    pub fn drawn_size(&self, part: Vec3) -> Vec3 {
+        self.file.unwrap_or(part) * self.scale
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
 fn is_zero(f: &f32) -> bool {
     *f == 0.0
+}
+
+impl Entity {
+    /// Attachments and Bones: their place is measured from their part without its size, as on
+    /// Roblox (everything else is stretched with what it's in).
+    pub fn fastened(&self) -> bool {
+        self.roblox.as_ref().is_some_and(|r| matches!(r.class.as_str(), "Attachment" | "Bone"))
+    }
+
+    /// What its transform is measured from, when its parent is at `parent`.
+    fn measured_from(&self, parent: Mat4) -> Mat4 {
+        if !self.fastened() {
+            return parent;
+        }
+        let (_, turn, at) = parent.to_scale_rotation_translation();
+        Mat4::from_rotation_translation(turn.normalize(), at)
+    }
+
+    /// Where its shape is drawn, when it is at `world`: a little off with a mesh's Offset.
+    pub fn drawn(&self, world: Mat4) -> Mat4 {
+        match self.roblox.as_ref().and_then(|r| r.mesh.as_ref()) {
+            Some(mesh) if mesh.offset != Vec3::ZERO => {
+                let (scale, _, _) = world.to_scale_rotation_translation();
+                world * Mat4::from_translation(mesh.offset / scale.max(Vec3::splat(1e-4)))
+            }
+            _ => world,
+        }
+    }
+
+    /// What's solid of it and where, when it is at `world`.
+    pub fn solid(&self, world: Mat4) -> (Shape, Mat4) {
+        let own = self.roblox.as_ref().and_then(|r| Some((r.mesh.as_ref()?, r.size?)));
+        let Some((mesh, size)) = own else { return (self.shape.clone(), world) };
+        let (_, rotation, position) = world.to_scale_rotation_translation();
+        (Shape::Primitive(mesh.solid.clone()), Mat4::from_scale_rotation_translation(size, rotation, position))
+    }
 }
 
 impl Default for Entity {
@@ -274,6 +392,29 @@ pub struct Settings {
     pub fog_start: f32,
     pub fog_height_falloff: f32,
     pub fog_sun_scatter: f32,
+    /// Over 0, the fog is haze: lit by the sky, and lying over it along the horizon (higher up
+    /// the bigger this is), as in Roblox's Atmosphere.
+    pub haze: f32,
+    /// The colour of the haze around the sun.
+    pub haze_glow: Vec3,
+    /// Clouds: how much of the sky they cover, how solid they are, and their colour.
+    pub cloud_cover: f32,
+    pub cloud_density: f32,
+    pub cloud_color: Vec3,
+    /// The light where there's no sky to be seen, under a roof (Roblox's Ambient), in place of
+    /// the sky's own. None: the sky lights everywhere alike.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indoor_ambient: Option<Vec3>,
+    /// How tall the blades on "Grass" terrain are, in studs (0 = none), and their colour.
+    pub grass: f32,
+    pub grass_color: Vec3,
+    /// A place's terrain, for games to swim in and dig up (see `ground`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voxels: Option<crate::ground::Saved>,
+    /// Degrees across of the sun shown in the sky; 0 = none (the made-up sky has its own).
+    pub sun_disc: f32,
+    /// Show `sky_image` in its own colours, instead of toning it down like real light.
+    pub sky_as_is: bool,
 
     /// How far from the camera the sun's shadows reach.
     pub shadow_distance: f32,
@@ -292,6 +433,9 @@ pub struct Settings {
     pub ssao_intensity: f32,
 
     pub antialiasing: bool,
+    /// Antialias over several frames (TAA) rather than within one (FXAA): smoother, and it
+    /// fills a lowered resolution back in.
+    pub temporal_aa: bool,
     pub contrast: f32,
     pub saturation: f32,
     pub brightness: f32,
@@ -310,6 +454,9 @@ pub struct Settings {
     /// The 3D view's resolution as a fraction of the screen's pixels (0.25-1): lower is faster
     /// but blurrier. High-DPI (Retina) screens have pixels to spare, so 0.75 there looks nearly the same.
     pub resolution_scale: f32,
+    /// Lowers the resolution a little while frames take too long to keep up with the screen,
+    /// and raises it again when they don't (with temporal antialiasing, which fills it back in).
+    pub dynamic_resolution: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +503,17 @@ impl Default for Settings {
             fog_start: 0.0,
             fog_height_falloff: 0.0,
             fog_sun_scatter: 0.0,
+            haze: 0.0,
+            haze_glow: Vec3::new(0.6, 0.4, 0.1),
+            cloud_cover: 0.0,
+            cloud_density: 0.5,
+            cloud_color: Vec3::ONE,
+            indoor_ambient: None,
+            grass: 0.0,
+            grass_color: Vec3::new(0.42, 0.55, 0.25),
+            voxels: None,
+            sun_disc: 0.0,
+            sky_as_is: false,
             shadow_distance: 250.0,
             shadow_softness: 1.0,
             shadow_resolution: 2048,
@@ -366,6 +524,7 @@ impl Default for Settings {
             ssao_radius: 0.5,
             ssao_intensity: 1.5,
             antialiasing: true,
+            temporal_aa: true,
             contrast: 1.0,
             saturation: 1.0,
             brightness: 0.0,
@@ -379,6 +538,7 @@ impl Default for Settings {
             far_blur: 0.5,
             near_blur: 0.0,
             resolution_scale: 1.0,
+            dynamic_resolution: true,
         }
     }
 }
@@ -387,9 +547,10 @@ impl Default for Settings {
 /// how high it is (1 straight up, below 0 under the horizon).
 pub fn sun_at(hours: f32, latitude: f32) -> (Vec3, f32) {
     let hour = (hours - 12.0) / 24.0 * std::f32::consts::TAU;
-    let latitude = latitude.to_radians();
-    //it rises in the east (+X), passes south (-Z... well, tilted by latitude) and sets in the west
-    let toward_sun = Vec3::new(-hour.sin(), hour.cos() * latitude.cos(), hour.cos() * latitude.sin()).normalize_or(Vec3::Y);
+    //it rises in the east (+X) and sets in the west, leaning south or north by how far the
+    //latitude is from where it's straight overhead in summer (23.5 degrees), as in Roblox
+    let lean = (latitude - 23.5).to_radians();
+    let toward_sun = Vec3::new(-hour.sin() * lean.cos(), hour.cos() * lean.cos(), lean.sin());
     (-toward_sun, toward_sun.y)
 }
 
@@ -409,6 +570,89 @@ pub struct Scene {
     /// scene (like copying it to the renderer) can be skipped on frames where nothing changed.
     #[serde(skip)]
     pub revision: Revision,
+    /// Which entities changed, when something wants to know (see `track_changes`): a server
+    /// sends only those to its clients instead of comparing every entity every frame.
+    #[serde(skip)]
+    pub changes: Changes,
+    #[serde(skip)]
+    pub edits: Edits,
+    /// How animations have the Bones that they move now (see `bending`).
+    #[serde(skip)]
+    pub poses: std::collections::HashMap<EntityId, Mat4>,
+}
+
+/// What changed or moved, in order, so what's worked out from the scene (see `queries::bounds`)
+/// can be kept in step with it instead of made again.
+#[derive(Debug)]
+pub struct Edits {
+    /// A new number whenever anything may have changed.
+    of: u64,
+    ids: Vec<EntityId>,
+    /// How many older ones were forgotten.
+    forgotten: usize,
+}
+
+impl Edits {
+    pub fn note(&mut self, id: EntityId) {
+        if self.ids.len() >= 1 << 16 {
+            self.ids.drain(..1 << 15);
+            self.forgotten += 1 << 15;
+        }
+        self.ids.push(id);
+    }
+
+    /// A place in it to come back to with `since`.
+    pub fn mark(&self) -> (u64, usize) {
+        (self.of, self.forgotten + self.ids.len())
+    }
+
+    /// What was noted since `mark`. None: anything may have changed.
+    pub fn since(&self, mark: (u64, usize)) -> Option<&[EntityId]> {
+        (mark.0 == self.of && mark.1 >= self.forgotten).then(|| &self.ids[mark.1 - self.forgotten..])
+    }
+}
+
+impl Default for Edits {
+    fn default() -> Self {
+        Edits { of: Revision::default().0, ids: Vec::new(), forgotten: 0 }
+    }
+}
+
+impl Clone for Edits {
+    /// (A copy goes its own way.)
+    fn clone(&self) -> Self {
+        Edits::default()
+    }
+}
+
+impl PartialEq for Edits {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The entities changed since `Scene::take_changes` (added, changed or removed: whichever it was
+/// is in the scene). Never makes two scenes unequal.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    pub on: bool,
+    pub ids: std::collections::BTreeSet<EntityId>,
+    /// Everything may have changed (something had all the entities to change).
+    pub all: bool,
+}
+
+impl Changes {
+    fn note(&mut self, id: EntityId) {
+        if self.on && !self.all {
+            self.ids.insert(id);
+        }
+    }
+}
+
+impl PartialEq for Changes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A number no other scene state has had: a new one is taken from a counter shared by every
@@ -492,21 +736,25 @@ impl Scene {
     }
 
     /// Adds an entity with a fresh id and returns that id.
+    /// A scene of just these entities of this one, with the ids they have here.
+    pub fn with_only(&self, entities: Vec<Entity>) -> Scene {
+        Scene { entities, next_id: self.next_id, settings: self.settings.clone(), ..Default::default() }
+    }
+
     pub fn add(&mut self, mut entity: Entity) -> EntityId {
         self.touch();
         self.next_id += 1;
         entity.id = self.next_id;
+        self.changes.note(entity.id);
+        self.edits.note(entity.id);
         self.entities.push(entity);
         self.next_id
     }
 
-    /// Where an entity is in `entities`. Ids are handed out in order, so they're normally sorted
-    /// and a binary search finds them; a file edited by hand might not be, so fall back to looking.
+    /// Where an entity is in `entities`: they're in the order of their ids, which are handed out
+    /// in order (and `load_scene` sees to it for a file edited by hand).
     pub fn position(&self, id: EntityId) -> Option<usize> {
-        match self.entities.binary_search_by_key(&id, |e| e.id) {
-            Ok(i) => Some(i),
-            Err(_) => self.entities.iter().position(|e| e.id == id),
-        }
+        self.entities.binary_search_by_key(&id, |e| e.id).ok()
     }
 
     pub fn get(&self, id: EntityId) -> Option<&Entity> {
@@ -515,13 +763,26 @@ impl Scene {
 
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
         self.touch();
+        self.changes.note(id);
+        self.edits.note(id);
         self.position(id).map(|i| &mut self.entities[i])
     }
 
-    /// `get_mut` without counting as a change: for code that may not change anything (an
-    /// inspector drawing its fields) and calls `touch` itself if it did.
-    pub fn get_mut_quietly(&mut self, id: EntityId) -> Option<&mut Entity> {
-        self.position(id).map(|i| &mut self.entities[i])
+    /// An entity's place, to move it without that counting as a change (physics and the network do).
+    pub fn place_mut(&mut self, id: EntityId) -> Option<&mut Transform> {
+        self.edits.note(id);
+        self.position(id).map(|i| &mut self.entities[i].transform)
+    }
+
+    /// Starts (or stops) keeping `changes`.
+    pub fn track_changes(&mut self, on: bool) {
+        self.changes = Changes { on, ..Default::default() };
+    }
+
+    /// The changes kept since the last call, and a fresh start.
+    pub fn take_changes(&mut self) -> Changes {
+        let on = self.changes.on;
+        std::mem::replace(&mut self.changes, Changes { on, ..Default::default() })
     }
 
     /// Notes that the scene changed (or may have).
@@ -532,6 +793,10 @@ impl Scene {
     /// All the entities, to change: counts as a change.
     pub fn entities_mut(&mut self) -> &mut Vec<Entity> {
         self.touch();
+        if self.changes.on {
+            self.changes.all = true;
+        }
+        self.edits = Edits::default();
         &mut self.entities
     }
 
@@ -557,9 +822,11 @@ impl Scene {
     /// Applies a `Change` and returns the one that undoes it.
     pub fn apply_change(&mut self, change: Change) -> Change {
         self.touch();
+        self.edits = Edits::default();
         let mut back = Change { next_id: self.next_id, ..Default::default() };
         for (id, state) in change.entities {
             let now = self.position(id);
+            self.changes.note(id);
             back.entities.push((id, now.map(|i| self.entities[i].clone())));
             match (now, state) {
                 (Some(i), Some(e)) => self.entities[i] = e,
@@ -605,7 +872,7 @@ impl Scene {
             let mut above = at.and_then(|i| world[i]).unwrap_or((Mat4::IDENTITY, true));
             while let Some(i) = chain.pop() {
                 let e = &self.entities[i];
-                above = (above.0 * e.transform.matrix(), above.1 && e.active);
+                above = (e.measured_from(above.0) * e.transform.matrix(), above.1 && e.active);
                 world[i] = Some(above);
             }
         }
@@ -632,10 +899,13 @@ impl Scene {
 
     /// The parent's world matrix (identity for top-level entities).
     pub fn parent_matrix(&self, id: EntityId) -> Mat4 {
-        match self.get(id).and_then(|e| e.parent) {
-            Some(parent) => self.world_matrix(parent),
-            None => Mat4::IDENTITY,
-        }
+        let Some(e) = self.get(id) else { return Mat4::IDENTITY };
+        self.matrix_for(e, e.parent)
+    }
+
+    /// What an entity's transform is measured from, under `parent`.
+    pub fn matrix_for(&self, e: &Entity, parent: Option<EntityId>) -> Mat4 {
+        parent.map_or(Mat4::IDENTITY, |p| e.measured_from(self.world_matrix(p)))
     }
 
     pub fn world_matrix(&self, id: EntityId) -> Mat4 {
@@ -644,6 +914,9 @@ impl Scene {
         let mut guard = 0;
         while let Some(e) = current {
             matrix = e.transform.matrix() * matrix;
+            if e.fastened() {
+                return self.matrix_for(e, e.parent) * matrix;
+            }
             current = e.parent.and_then(|p| self.get(p));
             guard += 1;
             if guard > 10_000 {
@@ -667,9 +940,25 @@ impl Scene {
 
     /// Removes an entity and everything under it.
     pub fn remove(&mut self, id: EntityId) {
-        let doomed: std::collections::HashSet<EntityId> = self.entities.iter().filter(|e| self.is_descendant(e.id, id)).map(|e| e.id).collect();
+        let doomed = self.entities.iter().filter(|e| self.is_descendant(e.id, id)).map(|e| e.id).collect::<Vec<_>>();
+        self.remove_all(doomed);
+    }
+
+    /// Removes just these entities.
+    pub fn remove_all(&mut self, mut ids: Vec<EntityId>) {
         self.touch();
-        self.entities.retain(|e| !doomed.contains(&e.id));
+        for &gone in &ids {
+            self.changes.note(gone);
+            self.edits.note(gone);
+        }
+        if ids.len() < 4 {
+            for at in ids.iter().filter_map(|id| self.position(*id)).collect::<std::collections::BTreeSet<_>>().into_iter().rev() {
+                self.entities.remove(at);
+            }
+            return;
+        }
+        ids.sort_unstable();
+        self.entities.retain(|e| ids.binary_search(&e.id).is_err());
     }
 
     /// Copies an entity and everything under it, next to the original. Returns the copy's id.
@@ -698,7 +987,7 @@ impl Scene {
             }
         }
         let world = self.world_matrix(id);
-        let parent_world = parent.map_or(Mat4::IDENTITY, |p| self.world_matrix(p));
+        let parent_world = self.get(id).map_or(Mat4::IDENTITY, |e| self.matrix_for(e, parent));
         if let Some(e) = self.get_mut(id) {
             e.parent = parent;
             e.transform.set_from_matrix(parent_world.inverse() * world);
@@ -727,5 +1016,80 @@ impl Scene {
 
     pub fn find_by_name(&self, name: &str) -> Option<EntityId> {
         self.entities.iter().find(|e| e.name == name).map(|e| e.id)
+    }
+}
+
+/// Reads a scene file, repairing parents that don't exist.
+pub fn load_scene(path: &std::path::Path) -> Result<Scene, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+    let mut scene: Scene = serde_json::from_str(&text).map_err(|e| format!("{} isn't a scene file: {e}", path.display()))?;
+    //repair: ids out of order, parents that don't exist
+    scene.entities.sort_by_key(|e| e.id);
+    let ids: Vec<EntityId> = scene.entities.iter().map(|e| e.id).collect();
+    for e in &mut scene.entities {
+        if e.parent.is_some_and(|p| !ids.contains(&p) || p == e.id) {
+            e.parent = None;
+        }
+    }
+    scene.next_id = scene.next_id.max(ids.iter().copied().max().unwrap_or(0));
+    unstretch(&mut scene);
+    Ok(scene)
+}
+
+/// Scenes used to have attachments measured in their part's size, squeezed to undo it: those are
+/// put as they are now (see `Entity::fastened`), in the same place.
+fn unstretch(scene: &mut Scene) {
+    let old = |e: &Entity| {
+        let size = scene.get(e.parent?)?.transform.scale;
+        let squeezed = e.fastened() && (size - 1.0).abs().max_element() > 1e-3 && (e.transform.scale * size - 1.0).abs().max_element() < 1e-2;
+        squeezed.then_some((e.id, size))
+    };
+    for (id, size) in scene.entities.iter().filter_map(old).collect::<Vec<_>>() {
+        if let Some(e) = scene.get_mut(id) {
+            e.transform.position *= size;
+            e.transform.scale = Vec3::ONE;
+        }
+    }
+}
+
+pub fn save_scene(path: &std::path::Path, scene: &Scene) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::to_string_pretty(scene).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("Couldn't save {}: {e}", path.display()))
+}
+
+/// A colour from a hex code ("#ff8000", "f80", "#ff800080"); the engine's own, so a server
+/// without it reads colours the same way.
+pub fn hex_color(code: &str) -> Option<Vec4> {
+    #[cfg(not(mobius_server))]
+    return mobius_game_engine::color::hex(code);
+    #[cfg(mobius_server)]
+    {
+        let code = code.trim().trim_start_matches('#');
+        let digits: Vec<u8> = code.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
+        let pairs = |d: &[u8]| -> Vec<u8> { d.chunks(2).map(|p| p[0] * 16 + p[1]).collect() };
+        let bytes: Vec<u8> = match digits.len() {
+            3 | 4 => digits.iter().map(|d| d * 17).collect(),
+            6 | 8 => pairs(&digits),
+            _ => return None,
+        };
+        let c = |b: u8| b as f32 / 255.0;
+        Some(Vec4::new(c(bytes[0]), c(bytes[1]), c(bytes[2]), c(bytes.get(3).copied().unwrap_or(255))))
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    /// Saving a loaded scene gives the same bytes (games are checked by a hash of their files).
+    #[test]
+    fn saving_again_changes_nothing() {
+        let text = r#"{"x": [8.940696716308595e-8, 109.82372283935548, 0.207843154668808, 1e300, -0.1]}"#;
+        let once: serde_json::Value = serde_json::from_str(text).unwrap();
+        let a = serde_json::to_string_pretty(&once).unwrap();
+        let twice: serde_json::Value = serde_json::from_str(&a).unwrap();
+        assert_eq!(a, serde_json::to_string_pretty(&twice).unwrap());
+        assert!(a.contains("8.940696716308595e-8"), "{a}");
     }
 }

@@ -1,7 +1,17 @@
 //! Turns the strings scripts use ("space", "cube", "gold"...) into the engine's types.
 //! Scripting languages have no Rust enums, so names are the friendliest way in.
 
-use wrath_game_engine::{Key, Primitive};
+#[cfg(not(mobius_server))]
+use mobius_game_engine::{Key, Primitive};
+
+/// A server has no keyboard: key names mean nothing there.
+#[cfg(mobius_server)]
+pub struct Key(pub i32);
+
+#[cfg(mobius_server)]
+pub fn key(_name: &str) -> Result<Key, String> {
+    Err("a server has no keyboard".into())
+}
 
 /// Lower case, without spaces, dashes or underscores, so "Left Shift", "left_shift" and "LEFTSHIFT" all match.
 fn normalise(name: &str) -> String {
@@ -11,6 +21,7 @@ fn normalise(name: &str) -> String {
         .collect()
 }
 
+#[cfg(not(mobius_server))]
 /// A key by name: "a".."z", "0".."9", "f1".."f24", "space", "escape", "left", "leftshift"...
 pub fn key(name: &str) -> Result<Key, String> {
     let n = normalise(name);
@@ -71,6 +82,7 @@ pub fn key(name: &str) -> Result<Key, String> {
     Ok(key)
 }
 
+#[cfg(not(mobius_server))]
 pub fn primitive(name: &str) -> Option<Primitive> {
     Some(match normalise(name).as_str() {
         "cube" => Primitive::Cube,

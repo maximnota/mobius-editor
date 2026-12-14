@@ -5,11 +5,12 @@
 use std::ffi::CString;
 use std::path::Path;
 
-use pyo3::exceptions::PyRuntimeError;
+use mlua::{MultiValue, Value as Lua};
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple};
 
-use super::{Field, Level};
+use super::{bridge, Field, Level};
 use crate::scene::EntityId;
 
 type V3 = (f32, f32, f32);
@@ -17,7 +18,7 @@ type V4 = (f32, f32, f32, f32);
 
 fn read_color(v: &Bound<'_, PyAny>) -> PyResult<glam::Vec4> {
     if let Ok(code) = v.extract::<String>() {
-        return wrath_game_engine::color::hex(&code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")));
+        return crate::scene::hex_color(&code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")));
     }
     if let Ok(c) = v.extract::<V4>() {
         return Ok(glam::Vec4::new(c.0, c.1, c.2, c.3) / 255.0);
@@ -37,7 +38,7 @@ fn err(e: String) -> PyErr {
 }
 
 /// An object in the running scene.
-#[pyclass(frozen, from_py_object, module = "wrath", name = "Object")]
+#[pyclass(frozen, from_py_object, module = "mobius", name = "Object")]
 #[derive(Clone)]
 struct Obj {
     id: EntityId,
@@ -124,6 +125,12 @@ impl Obj {
         super::exists(self.id)
     }
 
+    /// This object as Roblox's API knows it: its properties, methods and events.
+    #[getter]
+    fn instance(&self) -> PyResult<Value> {
+        bridge::instance(self.id).map(Value).map_err(err)
+    }
+
     fn overlaps(&self, other: Obj) -> bool {
         super::overlaps(self.id, other.id)
     }
@@ -145,8 +152,172 @@ impl Obj {
     }
 }
 
+/// Something of Roblox's API: an Instance, a signal, a Vector3, a function... It's used as in
+/// Luau, but with a dot for methods too: `part.Transparency = 0.5`, `emitter.Emit(20)`,
+/// `part.Touched.Connect(on_touched)`, `Vector3.new(1, 2, 3) * 2`.
+#[pyclass(unsendable, module = "roblox", name = "Value")]
+struct Value(Lua);
+
+#[pymethods]
+impl Value {
+    fn __getattr__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        //(Python looks for names like __iter__ and __await__ itself: those aren't Roblox's)
+        if name.starts_with("__") {
+            return Err(PyAttributeError::new_err(name.to_string()));
+        }
+        self.__getitem__(PyString::new(py, name).as_any())
+    }
+
+    fn __setattr__(&self, name: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__setitem__(name, value)
+    }
+
+    fn __getitem__<'py>(&self, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        to_python(key.py(), bridge::get(&self.0, to_lua(key)?).map_err(err)?)
+    }
+
+    fn __setitem__(&self, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        bridge::set(&self.0, to_lua(key)?, to_lua(value)?).map_err(err)
+    }
+
+    #[pyo3(signature = (*args))]
+    fn __call__<'py>(&self, args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyAny>> {
+        let given = args.iter().map(|a| to_lua(&a)).collect::<PyResult<MultiValue>>()?;
+        to_python(args.py(), bridge::call(&self.0, given).map_err(err)?)
+    }
+
+    fn __add__<'py>(&self, other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        self.operate("+", other)
+    }
+    fn __sub__<'py>(&self, other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        self.operate("-", other)
+    }
+    fn __mul__<'py>(&self, other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        self.operate("*", other)
+    }
+    fn __rmul__<'py>(&self, other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        self.operate("*", other)
+    }
+    fn __truediv__<'py>(&self, other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        self.operate("/", other)
+    }
+    fn __neg__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        to_python(py, bridge::operate("-", self.0.clone(), Lua::Nil).map_err(err)?)
+    }
+
+    fn __len__(&self) -> PyResult<usize> {
+        let length = bridge::operate("#", self.0.clone(), Lua::Nil).map_err(err)?;
+        Ok(length.as_f64().unwrap_or(0.0) as usize)
+    }
+
+    fn __bool__(&self) -> bool {
+        true
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        self.0.equals(&to_lua(other)?).map_err(|e| err(e.to_string()))
+    }
+
+    fn __hash__(&self) -> usize {
+        self.0.to_pointer() as usize
+    }
+
+    fn __repr__(&self) -> String {
+        bridge::text(&self.0)
+    }
+}
+
+impl Value {
+    fn operate<'py>(&self, op: &str, other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        to_python(other.py(), bridge::operate(op, self.0.clone(), to_lua(other)?).map_err(err)?)
+    }
+}
+
+/// Lists, tuples and dicts become tables; a function can be called from Luau (an event's
+/// handler, a task...).
+fn to_lua(v: &Bound<'_, PyAny>) -> PyResult<Lua> {
+    if v.is_none() {
+        return Ok(Lua::Nil);
+    }
+    if let Ok(value) = v.cast::<Value>() {
+        return Ok(value.borrow().0.clone());
+    }
+    if let Ok(object) = v.extract::<Obj>() {
+        return bridge::instance(object.id).map_err(err);
+    }
+    if let Ok(b) = v.cast::<pyo3::types::PyBool>() {
+        return Ok(Lua::Boolean(b.is_true()));
+    }
+    if let Ok(n) = v.extract::<f64>() {
+        return Ok(Lua::Number(n));
+    }
+    let lua = bridge::lua().map_err(err)?;
+    let fail = |e: mlua::Error| err(e.to_string());
+    if let Ok(text) = v.extract::<String>() {
+        return lua.create_string(&text).map(Lua::String).map_err(fail);
+    }
+    if v.is_callable() {
+        let function = v.clone().unbind();
+        let handler = lua.create_function(move |_, args: MultiValue| {
+            Python::attach(|py| {
+                let args = args.into_iter().map(|a| to_python(py, a)).collect::<PyResult<Vec<_>>>()?;
+                to_lua(&function.bind(py).call1(PyTuple::new(py, args)?)?)
+            })
+            .map_err(|e| mlua::Error::runtime(Python::attach(|py| describe(py, e))))
+        });
+        return handler.map(Lua::Function).map_err(fail);
+    }
+    let table = lua.create_table().map_err(fail)?;
+    if let Ok(dict) = v.cast::<PyDict>() {
+        for (key, value) in dict {
+            table.set(to_lua(&key)?, to_lua(&value)?).map_err(fail)?;
+        }
+    } else {
+        for item in v.try_iter()? {
+            table.push(to_lua(&item?)?).map_err(fail)?;
+        }
+    }
+    Ok(Lua::Table(table))
+}
+
+fn to_python(py: Python<'_>, v: Lua) -> PyResult<Bound<'_, PyAny>> {
+    Ok(match v {
+        Lua::Nil => py.None().into_bound(py),
+        Lua::Boolean(b) => pyo3::types::PyBool::new(py, b).to_owned().into_any(),
+        Lua::Integer(i) => i.into_pyobject(py)?.into_any(),
+        Lua::Number(n) if n.fract() == 0.0 && n.abs() < 1e15 => (n as i64).into_pyobject(py)?.into_any(),
+        Lua::Number(n) => n.into_pyobject(py)?.into_any(),
+        Lua::String(s) => PyString::new(py, &s.to_string_lossy()).into_any(),
+        other => match bridge::list(&other) {
+            Some(items) => {
+                let items = items.into_iter().map(|i| to_python(py, i)).collect::<PyResult<Vec<_>>>()?;
+                PyList::new(py, items)?.into_any()
+            }
+            None => Bound::new(py, Value(other))?.into_any(),
+        },
+    })
+}
+
+/// `from roblox import game, workspace, Vector3, task`: any of Roblox's globals.
+#[pyfunction]
+fn roblox_global<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    match bridge::global(name).map_err(err)? {
+        //(Python asks modules for names like __path__)
+        Lua::Nil => Err(PyAttributeError::new_err(format!("Roblox has nothing called {name}"))),
+        //(even a plain table is wanted as it is: Vector3, task, math)
+        table @ Lua::Table(_) => Ok(Bound::new(py, Value(table))?.into_any()),
+        other => to_python(py, other),
+    }
+}
+
+/// The scene's object behind a Roblox Instance.
+#[pyfunction]
+fn object(instance: &Bound<'_, PyAny>) -> PyResult<Option<Obj>> {
+    Ok(bridge::object(&to_lua(instance)?).map(|id| Obj { id }))
+}
+
 /// Where print() goes: the editor's console.
-#[pyclass(module = "wrath")]
+#[pyclass(module = "mobius")]
 struct ConsoleWriter {
     level: Level,
     line: String,
@@ -241,7 +412,7 @@ fn mouse_world() -> V3 {
 
 #[pyfunction]
 fn hex(code: &str) -> PyResult<V4> {
-    let c = wrath_game_engine::color::hex(code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))? * 255.0;
+    let c = crate::scene::hex_color(code).ok_or_else(|| err(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))? * 255.0;
     Ok((c.x.round(), c.y.round(), c.z.round(), c.w.round()))
 }
 
@@ -265,18 +436,12 @@ fn play_sound(path: &str, volume: f32) {
 /// Keeps a number, text or True/False between runs of the game (None forgets it).
 #[pyfunction]
 fn save(key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-    let json = if value.is_none() {
-        serde_json::Value::Null
-    } else if let Ok(b) = value.cast::<pyo3::types::PyBool>() {
-        b.is_true().into()
-    } else if let Ok(i) = value.extract::<i64>() {
-        i.into()
-    } else if let Ok(f) = value.extract::<f64>() {
-        serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
-    } else if let Ok(t) = value.extract::<String>() {
-        t.into()
-    } else {
-        return Err(err("wrath.save keeps numbers, text and True/False".into()));
+    let json = match to_lua(value)? {
+        Lua::Nil => serde_json::Value::Null,
+        Lua::Boolean(b) => b.into(),
+        Lua::Number(n) => n.into(),
+        Lua::String(s) => s.to_string_lossy().into(),
+        _ => return Err(err("mobius.save keeps numbers, text and True/False".into())),
     };
     super::save(key, json).map_err(err)
 }
@@ -284,39 +449,26 @@ fn save(key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
 #[pyfunction]
 #[pyo3(signature = (key, default = None))]
 fn load<'py>(py: Python<'py>, key: &str, default: Option<Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
-    let none = || py.None().into_bound(py);
-    Ok(match super::load(key) {
-        Some(serde_json::Value::Bool(b)) => pyo3::types::PyBool::new(py, b).to_owned().into_any(),
-        Some(serde_json::Value::Number(n)) => match n.as_i64() {
-            Some(i) => i.into_pyobject(py)?.into_any(),
-            None => n.as_f64().unwrap_or(0.0).into_pyobject(py)?.into_any(),
-        },
-        Some(serde_json::Value::String(t)) => t.into_pyobject(py)?.into_any(),
-        _ => default.unwrap_or_else(none),
-    })
+    match super::load(key) {
+        Some(serde_json::Value::Bool(b)) => to_python(py, Lua::Boolean(b)),
+        Some(serde_json::Value::Number(n)) => to_python(py, Lua::Number(n.as_f64().unwrap_or(0.0))),
+        Some(serde_json::Value::String(t)) => Ok(PyString::new(py, &t).into_any()),
+        _ => Ok(default.unwrap_or_else(|| py.None().into_bound(py))),
+    }
 }
 
 fn make_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    let m = PyModule::new(py, "wrath")?;
+    let m = PyModule::new(py, "mobius")?;
     m.add_class::<Obj>()?;
-    m.add_function(wrap_pyfunction!(log, &m)?)?;
-    m.add_function(wrap_pyfunction!(hex, &m)?)?;
-    m.add_function(wrap_pyfunction!(rgb, &m)?)?;
-    m.add_function(wrap_pyfunction!(find, &m)?)?;
-    m.add_function(wrap_pyfunction!(spawn, &m)?)?;
-    m.add_function(wrap_pyfunction!(instantiate, &m)?)?;
-    m.add_function(wrap_pyfunction!(destroy, &m)?)?;
-    m.add_function(wrap_pyfunction!(overlaps, &m)?)?;
-    m.add_function(wrap_pyfunction!(key_held, &m)?)?;
-    m.add_function(wrap_pyfunction!(key_pressed, &m)?)?;
-    m.add_function(wrap_pyfunction!(mouse_held, &m)?)?;
-    m.add_function(wrap_pyfunction!(mouse_pressed, &m)?)?;
-    m.add_function(wrap_pyfunction!(mouse_position, &m)?)?;
-    m.add_function(wrap_pyfunction!(mouse_world, &m)?)?;
-    m.add_function(wrap_pyfunction!(time, &m)?)?;
-    m.add_function(wrap_pyfunction!(play_sound, &m)?)?;
-    m.add_function(wrap_pyfunction!(save, &m)?)?;
-    m.add_function(wrap_pyfunction!(load, &m)?)?;
+    macro_rules! functions {
+        ($($name:ident)*) => { $(m.add_function(wrap_pyfunction!($name, &m)?)?;)* };
+    }
+    functions! {
+        log hex rgb find spawn instantiate
+        destroy overlaps key_held key_pressed mouse_held mouse_pressed
+        mouse_position mouse_world time play_sound save load
+        object
+    }
     Ok(m)
 }
 
@@ -340,9 +492,14 @@ impl PyScripts {
     pub fn new() -> Result<Self, String> {
         Python::attach(|py| {
             let setup = || -> PyResult<()> {
-                let module = make_module(py)?;
-                py.import("sys")?.getattr("modules")?.set_item("wrath", module)?;
                 let sys = py.import("sys")?;
+                let modules = sys.getattr("modules")?;
+                let mobius = make_module(py)?;
+                modules.set_item("wrath", &mobius)?; //(what it was called before)
+                modules.set_item("mobius", mobius)?;
+                let roblox = PyModule::new(py, "roblox")?;
+                roblox.setattr("__getattr__", wrap_pyfunction!(roblox_global, &roblox)?)?;
+                modules.set_item("roblox", roblox)?;
                 sys.setattr("stdout", Py::new(py, ConsoleWriter { level: Level::Info, line: String::new() })?)?;
                 sys.setattr("stderr", Py::new(py, ConsoleWriter { level: Level::Error, line: String::new() })?)?;
                 Ok(())
@@ -352,7 +509,7 @@ impl PyScripts {
         Ok(Self { instances: Vec::new() })
     }
 
-    pub fn load(&mut self, path: &Path, _entity: EntityId) -> Result<usize, String> {
+    pub fn load(&mut self, path: &Path) -> Result<usize, String> {
         let source = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
         let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Python::attach(|py| {

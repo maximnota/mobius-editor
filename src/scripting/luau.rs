@@ -1,12 +1,14 @@
 //! Luau scripts. A script returns a table with `start(obj)` and `update(obj, dt)`; it's run once
-//! per object, so each object gets its own table and locals.
+//! per object, so each object gets its own table and locals. They run in the same Luau state as
+//! Roblox's API (see `rbx`), so `game`, `workspace`, `Instance` and the rest are there too.
 
 use std::path::Path;
 
 use glam::Vec4;
 use mlua::{FromLua, Function, IntoLua, Lua, Table, UserData, UserDataFields, UserDataMethods, Value, Variadic};
 
-use super::{Field, Level};
+use super::rbx::{from_json, to_json};
+use super::{bridge, Field, Level};
 use crate::scene::EntityId;
 
 fn fail(e: impl Into<String>) -> mlua::Error {
@@ -54,7 +56,7 @@ fn read_color(v: Value) -> mlua::Result<Vec4> {
     match v {
         Value::String(code) => {
             let code = code.to_str()?.to_string();
-            wrath_game_engine::color::hex(&code).ok_or_else(|| fail(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))
+            crate::scene::hex_color(&code).ok_or_else(|| fail(format!("{code:?} isn't a colour code; use one like \"#ff8000\"")))
         }
         Value::Table(t) => {
             let n = |i: usize, k: &str| -> mlua::Result<Option<f32>> {
@@ -112,103 +114,20 @@ fn to_text(values: &Variadic<Value>) -> String {
     values.iter().map(|v| v.to_string().unwrap_or_else(|_| format!("{v:?}"))).collect::<Vec<_>>().join("\t")
 }
 
-/// A value `wrath.save` can keep: a number, text, true/false, or nil to forget it.
-fn to_json(value: Value) -> mlua::Result<serde_json::Value> {
-    Ok(match value {
-        Value::Nil => serde_json::Value::Null,
-        Value::Boolean(b) => b.into(),
-        Value::Integer(i) => i.into(),
-        Value::Number(n) => serde_json::Number::from_f64(n).map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::String(s) => s.to_str()?.to_string().into(),
-        other => return Err(fail(format!("wrath.save keeps numbers, text and true/false, not a {}", other.type_name()))),
-    })
-}
-
-fn from_json(lua: &Lua, value: serde_json::Value) -> mlua::Result<Value> {
-    Ok(match value {
-        serde_json::Value::Bool(b) => Value::Boolean(b),
-        serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
-        serde_json::Value::String(s) => Value::String(lua.create_string(&s)?),
-        _ => Value::Nil,
-    })
-}
-
 pub struct Luau {
     lua: Lua,
     instances: Vec<Table>,
 }
 
 impl Luau {
-    pub fn new() -> Self {
-        let lua = Lua::new();
-        if let Err(e) = Self::install(&lua) {
+    pub fn new(lua: &Lua) -> Self {
+        if let Err(e) = install(lua) {
             super::log(Level::Error, format!("Couldn't set up Luau: {e}"));
         }
-        Self { lua, instances: Vec::new() }
+        Self { lua: lua.clone(), instances: Vec::new() }
     }
 
-    /// The `wrath` global and a `print` that writes to the console.
-    fn install(lua: &Lua) -> mlua::Result<()> {
-        let wrath = lua.create_table()?;
-        let f = |lua: &Lua, t: &Table, name: &str, func: Function| -> mlua::Result<()> {
-            let _ = lua;
-            t.set(name, func)
-        };
-        f(lua, &wrath, "log", lua.create_function(|_, values: Variadic<Value>| {
-            super::log(Level::Info, to_text(&values));
-            Ok(())
-        })?)?;
-        f(lua, &wrath, "find", lua.create_function(|_, name: String| Ok(super::find(&name).map(Obj)))?)?;
-        f(lua, &wrath, "spawn", lua.create_function(|_, shape: Option<String>| {
-            super::spawn(shape.as_deref().unwrap_or("")).map(Obj).map_err(fail)
-        })?)?;
-        f(lua, &wrath, "instantiate", lua.create_function(|_, o: Obj| super::instantiate(o.0).map(Obj).ok_or_else(|| fail("That object has been destroyed")))?)?;
-        f(lua, &wrath, "destroy", lua.create_function(|_, o: Obj| {
-            super::destroy(o.0);
-            Ok(())
-        })?)?;
-        f(lua, &wrath, "overlaps", lua.create_function(|_, (a, b): (Obj, Obj)| Ok(super::overlaps(a.0, b.0)))?)?;
-        f(lua, &wrath, "key_held", lua.create_function(|_, k: String| super::key(&k, false).map_err(fail))?)?;
-        f(lua, &wrath, "key_pressed", lua.create_function(|_, k: String| super::key(&k, true).map_err(fail))?)?;
-        f(lua, &wrath, "mouse_held", lua.create_function(|_, b: Option<String>| {
-            Ok(super::mouse(super::mouse_button(b.as_deref().unwrap_or("left")).map_err(fail)?, false))
-        })?)?;
-        f(lua, &wrath, "mouse_pressed", lua.create_function(|_, b: Option<String>| {
-            Ok(super::mouse(super::mouse_button(b.as_deref().unwrap_or("left")).map_err(fail)?, true))
-        })?)?;
-        f(lua, &wrath, "mouse_position", lua.create_function(|_, ()| {
-            let p = super::mouse_position();
-            Ok(Value::Vector(mlua::Vector::new(p.x, p.y, 0.0)))
-        })?)?;
-        f(lua, &wrath, "mouse_world", lua.create_function(|_, ()| {
-            let p = super::mouse_world();
-            Ok(Value::Vector(mlua::Vector::new(p.x, p.y, p.z)))
-        })?)?;
-        f(lua, &wrath, "time", lua.create_function(|_, ()| Ok(super::time()))?)?;
-        f(lua, &wrath, "play_sound", lua.create_function(|_, (path, volume): (String, Option<f32>)| {
-            super::play_sound(&path, volume.unwrap_or(1.0));
-            Ok(())
-        })?)?;
-        f(lua, &wrath, "save", lua.create_function(|_, (key, value): (String, Value)| {
-            super::save(&key, to_json(value)?).map_err(fail)
-        })?)?;
-        f(lua, &wrath, "load", lua.create_function(|lua, (key, default): (String, Value)| {
-            Ok(match super::load(&key) {
-                Some(v) => from_json(lua, v)?,
-                None => default,
-            })
-        })?)?;
-        f(lua, &wrath, "rgb", lua.create_function(|lua, (r, g, b, a): (f32, f32, f32, Option<f32>)| lua.create_sequence_from([r, g, b, a.unwrap_or(255.0)]))?)?;
-        f(lua, &wrath, "hex", lua.create_function(|lua, code: String| color_table(lua, read_color(Value::String(lua.create_string(&code)?))?))?)?;
-        lua.globals().set("wrath", wrath)?;
-        lua.globals().set("print", lua.create_function(|_, values: Variadic<Value>| {
-            super::log(Level::Info, to_text(&values));
-            Ok(())
-        })?)?;
-        Ok(())
-    }
-
-    pub fn load(&mut self, path: &Path, _entity: EntityId) -> Result<usize, String> {
+    pub fn load(&mut self, path: &Path) -> Result<usize, String> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let source = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
         let table: Table = self.lua.load(&source).set_name(format!("@{name}")).eval()
@@ -232,4 +151,47 @@ impl Luau {
         }
         .map_err(|e| e.to_string())
     }
+}
+
+/// The `mobius` global.
+fn install(lua: &Lua) -> mlua::Result<()> {
+    let mobius = lua.create_table()?;
+    macro_rules! function {
+        ($name:literal, $f:expr) => {
+            mobius.set($name, lua.create_function($f)?)?;
+        };
+    }
+    let button = |name: Option<String>| super::mouse_button(name.as_deref().unwrap_or("left")).map_err(fail);
+    function!("log", |_, values: Variadic<Value>| {
+        super::log(Level::Info, to_text(&values));
+        Ok(())
+    });
+    function!("find", |_, name: String| Ok(super::find(&name).map(Obj)));
+    function!("spawn", |_, shape: Option<String>| super::spawn(shape.as_deref().unwrap_or("")).map(Obj).map_err(fail));
+    function!("instantiate", |_, o: Obj| super::instantiate(o.0).map(Obj).ok_or_else(|| fail("That object has been destroyed")));
+    function!("destroy", |_, o: Obj| {
+        super::destroy(o.0);
+        Ok(())
+    });
+    //an object as Roblox's API knows it, and back
+    function!("instance", |_, o: Obj| bridge::instance(o.0).map_err(fail));
+    function!("object", |_, instance: Value| Ok(bridge::object(&instance).map(Obj)));
+    function!("overlaps", |_, (a, b): (Obj, Obj)| Ok(super::overlaps(a.0, b.0)));
+    function!("key_held", |_, key: String| super::key(&key, false).map_err(fail));
+    function!("key_pressed", |_, key: String| super::key(&key, true).map_err(fail));
+    function!("mouse_held", move |_, name: Option<String>| Ok(super::mouse(button(name)?, false)));
+    function!("mouse_pressed", move |_, name: Option<String>| Ok(super::mouse(button(name)?, true)));
+    function!("mouse_position", |_, ()| Ok(vector(super::mouse_position().extend(0.0).extend(0.0))));
+    function!("mouse_world", |_, ()| Ok(vector(super::mouse_world().extend(0.0))));
+    function!("time", |_, ()| Ok(super::time()));
+    function!("play_sound", |_, (path, volume): (String, Option<f32>)| {
+        super::play_sound(&path, volume.unwrap_or(1.0));
+        Ok(())
+    });
+    function!("save", |_, (key, value): (String, Value)| super::save(&key, to_json(&value, 0).map_err(fail)?).map_err(fail));
+    function!("load", |lua, (key, default): (String, Value)| super::load(&key).map_or(Ok(default), |v| from_json(lua, &v)));
+    function!("rgb", |lua, (r, g, b, a): (f32, f32, f32, Option<f32>)| lua.create_sequence_from([r, g, b, a.unwrap_or(255.0)]));
+    function!("hex", |lua, code: Value| color_table(lua, read_color(code)?));
+    lua.globals().set("wrath", &mobius)?; //(what it was called before)
+    lua.globals().set("mobius", mobius)
 }

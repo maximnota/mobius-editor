@@ -60,18 +60,21 @@ pub fn copy_emoji_font(project: &Path) {
     }
 }
 
-fn studio_fonts() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut dirs = vec![
-        PathBuf::from("/Applications/RobloxStudio.app/Contents/Resources/content/fonts"),
-        home.join("Applications/RobloxStudio.app/Contents/Resources/content/fonts"),
-    ];
+/// Where Roblox Studio installs on this computer keep what comes with them.
+pub fn studio_content() -> Vec<PathBuf> {
+    let app = "Applications/RobloxStudio.app/Contents/Resources/content";
+    let mut dirs = vec![Path::new("/").join(app), crate::project::home().join(app)];
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         if let Ok(versions) = std::fs::read_dir(Path::new(&local).join("Roblox").join("Versions")) {
-            dirs.extend(versions.flatten().map(|v| v.path().join("content").join("fonts")));
+            dirs.extend(versions.flatten().map(|v| v.path().join("content")));
         }
     }
-    dirs.into_iter().find(|d| d.is_dir())
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
+fn studio_fonts() -> Option<PathBuf> {
+    studio_content().into_iter().map(|d| d.join("fonts")).find(|d| d.is_dir())
 }
 
 /// The font file for a Roblox font: the project's copy, else Studio's (copied into the project
@@ -89,7 +92,6 @@ pub fn resolve(project: &Path, family: &str, weight: u16, italic: bool) -> Optio
 }
 
 /// Copies a family's font into the project, if Studio has it (at import).
-#[cfg_attr(not(feature = "roblox-import"), allow(dead_code))]
 pub fn copy_into(project: &Path, family: &str, weight: u16) {
     let _ = resolve(project, family, weight, false);
 }

@@ -1,0 +1,260 @@
+{
+  "settings": {
+    "mode": "3D",
+    "background": [
+      0.18,
+      0.2,
+      0.24
+    ],
+    "ambient": [
+      0.25,
+      0.25,
+      0.25
+    ],
+    "sky": true,
+    "fog_density": 0.0,
+    "hdr": true,
+    "bloom": false,
+    "shadows": true,
+    "ssao": false,
+    "sun_from_time": false,
+    "time_of_day": 14.0,
+    "latitude": 41.7,
+    "exposure": 1.0,
+    "tone_mapping": "Aces",
+    "environment_intensity": 1.0,
+    "sky_image": null,
+    "fog_color": null,
+    "fog_start": 0.0,
+    "fog_height_falloff": 0.0,
+    "fog_sun_scatter": 0.0,
+    "shadow_distance": 250.0,
+    "shadow_softness": 1.0,
+    "shadow_resolution": 2048,
+    "shadow_cascades": 4,
+    "bloom_threshold": 1.0,
+    "bloom_intensity": 0.5,
+    "bloom_size": 6,
+    "ssao_radius": 0.5,
+    "ssao_intensity": 1.5,
+    "antialiasing": true,
+    "temporal_aa": true,
+    "contrast": 1.0,
+    "saturation": 1.0,
+    "brightness": 0.0,
+    "tint": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "vignette": 0.0,
+    "sun_rays": 0.0,
+    "sun_rays_spread": 0.5,
+    "depth_of_field": false,
+    "focus_distance": 50.0,
+    "in_focus_radius": 25.0,
+    "far_blur": 0.5,
+    "near_blur": 0.0,
+    "resolution_scale": 1.0,
+    "dynamic_resolution": true
+  },
+  "entities": [
+    {
+      "id": 1,
+      "name": "Main Camera",
+      "parent": null,
+      "active": true,
+      "transform": {
+        "position": [
+          0.0,
+          2.0,
+          8.0
+        ],
+        "rotation": [
+          -10.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "shape": "None",
+      "color": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "texture": null,
+      "material": {
+        "shading": "Lit",
+        "metallic": 0.0,
+        "roughness": 0.5,
+        "shininess": 32.0,
+        "pixel_art": false,
+        "normal_map": null,
+        "tile": 0.0
+      },
+      "cast_shadows": true,
+      "light": null,
+      "camera": {
+        "fov": 60.0,
+        "orthographic": false,
+        "size": 10.0
+      },
+      "script": null
+    },
+    {
+      "id": 2,
+      "name": "Sun",
+      "parent": null,
+      "active": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          -50.0,
+          30.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "shape": "None",
+      "color": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "texture": null,
+      "material": {
+        "shading": "Lit",
+        "metallic": 0.0,
+        "roughness": 0.5,
+        "shininess": 32.0,
+        "pixel_art": false,
+        "normal_map": null,
+        "tile": 0.0
+      },
+      "cast_shadows": true,
+      "light": {
+        "kind": "Directional",
+        "color": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "intensity": 2.5,
+        "range": 10.0,
+        "shadows": true,
+        "inner_angle": 15.0,
+        "outer_angle": 22.0
+      },
+      "camera": null,
+      "script": null
+    },
+    {
+      "id": 3,
+      "name": "Ground",
+      "parent": null,
+      "active": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          20.0,
+          1.0,
+          20.0
+        ]
+      },
+      "shape": {
+        "Primitive": "plane"
+      },
+      "color": [
+        0.55,
+        0.57,
+        0.6,
+        1.0
+      ],
+      "texture": null,
+      "material": {
+        "shading": "Lit",
+        "metallic": 0.0,
+        "roughness": 0.5,
+        "shininess": 32.0,
+        "pixel_art": false,
+        "normal_map": null,
+        "tile": 0.0
+      },
+      "cast_shadows": true,
+      "light": null,
+      "camera": null,
+      "script": null
+    },
+    {
+      "id": 4,
+      "name": "Cube",
+      "parent": null,
+      "active": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "shape": {
+        "Primitive": "cube"
+      },
+      "color": [
+        0.9,
+        0.5,
+        0.2,
+        1.0
+      ],
+      "texture": null,
+      "material": {
+        "shading": "Lit",
+        "metallic": 0.0,
+        "roughness": 0.5,
+        "shininess": 32.0,
+        "pixel_art": false,
+        "normal_map": null,
+        "tile": 0.0
+      },
+      "cast_shadows": true,
+      "light": null,
+      "camera": null,
+      "script": "scripts/spin.luau"
+    }
+  ],
+  "next_id": 4
+}

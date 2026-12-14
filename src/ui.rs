@@ -2,11 +2,11 @@
 //! they draw themselves and say what happened. `UiState` remembers what needs to survive between
 //! frames (which field is being typed in, what's being dragged, open menus, scroll positions).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use glam::{Vec2, Vec3, Vec4};
-use wrath_game_engine::{Engine, FontId, Key, MouseButton, Rect};
+use mobius_game_engine::{Engine, FontId, Key, MouseButton, Rect};
 
 pub mod theme {
     use glam::Vec4;
@@ -25,6 +25,8 @@ pub mod theme {
     pub const GREEN: Vec4 = Vec4::new(0.4, 0.85, 0.35, 1.0);
     pub const BLUE: Vec4 = Vec4::new(0.3, 0.55, 1.0, 1.0);
     pub const YELLOW: Vec4 = Vec4::new(1.0, 0.85, 0.25, 1.0);
+    /// Over what's behind a window or a label.
+    pub const SHADE: Vec4 = Vec4::new(0.0, 0.0, 0.0, 0.45);
 }
 
 pub const TEXT_SIZE: f32 = 13.0;
@@ -46,6 +48,8 @@ struct Editing {
     buffer: String,
     cursor: usize,
     select_all: bool,
+    /// A password: shown as stars, and not copied.
+    secret: bool,
 }
 
 pub struct Popup {
@@ -71,6 +75,10 @@ pub struct UiState {
     repeat: HashMap<i32, f32>,
     pub tooltip: Option<String>,
     picker: Option<Picker>,
+    /// Values on their way to others (see `Ui::ease`), and when each was last asked for.
+    eased: HashMap<Id, (f32, f32)>,
+    /// Sections that are folded away.
+    pub folded: HashSet<Id>,
 }
 
 /// The colour picker open under a colour field.
@@ -90,6 +98,11 @@ impl UiState {
     /// True while the user is typing in a field (so shortcuts should leave keys alone).
     pub fn typing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    /// Leaves the field being typed in.
+    pub fn stop_typing(&mut self) {
+        self.editing = None;
     }
 
     pub fn scroll_at(&self, id: Id) -> f32 {
@@ -122,12 +135,22 @@ impl<'a> Ui<'a> {
         let mouse = e.mouse_position();
         let blocked = s.popup_rect.is_some_and(|r| r.contains(mouse)) || s.picker.as_ref().is_some_and(|p| picker_rect(p).contains(mouse) || p.drag != 0);
         s.tooltip = None;
+        let now = e.time();
+        s.eased.retain(|_, (_, asked)| now - *asked < 0.3);
         Ui { e, s, font, mouse, blocked }
     }
 
     /// Nothing takes the mouse this frame (something is drawn over the whole editor).
     pub fn block(&mut self) {
         self.blocked = true;
+    }
+
+    /// Draws something that doesn't take the mouse.
+    pub fn untouched<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let blocked = std::mem::replace(&mut self.blocked, true);
+        let done = draw(self);
+        self.blocked = blocked;
+        done
     }
 
     // ---- input ----
@@ -203,6 +226,26 @@ impl<'a> Ui<'a> {
             self.s.dragging = false;
         }
         (clicked, drag)
+    }
+
+    // ---- moving smoothly ----
+
+    /// A value on its way to `target`, quickly at first and then gently. One that hasn't been
+    /// asked for lately starts there.
+    pub fn ease(&mut self, id: Id, target: f32) -> f32 {
+        let now = self.e.time();
+        let (value, asked) = self.s.eased.entry(id).or_insert((target, now));
+        *value += (target - *value) * (1.0 - ((*asked - now) * 16.0).exp());
+        if (target - *value).abs() < 0.003 {
+            *value = target;
+        }
+        *asked = now;
+        *value
+    }
+
+    /// Where `ease` goes on from.
+    pub fn ease_from(&mut self, id: Id, value: f32) {
+        self.s.eased.insert(id, (value, self.e.time()));
     }
 
     // ---- drawing ----
@@ -287,7 +330,9 @@ impl<'a> Ui<'a> {
         let (clicked, _) = self.interact(id, r, false);
         let held = self.s.active.is_some_and(|(a, _)| a == id);
         let base = color.unwrap_or(theme::BUTTON);
-        let bg = if held { base * 0.8 } else if self.hover(r) { base + Vec4::new(0.06, 0.06, 0.07, 0.0) } else { base };
+        let lit = self.hover(r) as u8 as f32;
+        let lit = self.ease(id, lit);
+        let bg = if held { base * 0.8 } else { base + Vec4::new(0.06, 0.06, 0.07, 0.0) * lit };
         self.round(r, bg.with_w(1.0));
         self.label_centered(r, theme::TEXT, label);
         clicked
@@ -323,13 +368,31 @@ impl<'a> Ui<'a> {
 
     /// A one-line text box; changes as you type. Returns true when the text changed.
     pub fn text_field(&mut self, id: Id, r: Rect, value: &mut String) -> bool {
-        let editing = self.s.editing.as_ref().is_some_and(|e| e.id == id);
-        if !editing {
+        self.any_text_field(id, r, value, false)
+    }
+
+    /// A one-line box for a password: shows stars, and won't copy. Returns true when it changed.
+    pub fn password_field(&mut self, id: Id, r: Rect, value: &mut String) -> bool {
+        self.any_text_field(id, r, value, true)
+    }
+
+    /// A text box that says what it's for while it's empty.
+    pub fn search_field(&mut self, id: Id, r: Rect, value: &mut String, hint: &str) {
+        self.text_field(id, r, value);
+        if value.is_empty() && !self.is_editing(id) {
+            self.label(Rect::new(r.x + 6.0, r.y, r.w - 8.0, r.h), theme::TEXT_DIM, hint);
+        }
+    }
+
+    fn any_text_field(&mut self, id: Id, r: Rect, value: &mut String, secret: bool) -> bool {
+        if !self.is_editing(id) {
             if self.pressed(r) {
-                self.start_editing(id, value.clone());
+                self.begin_typing(id, value);
+                self.s.editing.as_mut().unwrap().secret = secret;
             }
             self.round(r, theme::FIELD);
-            self.label(Rect::new(r.x + 4.0, r.y, r.w - 8.0, r.h), theme::TEXT, value);
+            let stars = "*".repeat(if secret { value.chars().count() } else { 0 });
+            self.label(Rect::new(r.x + 4.0, r.y, r.w - 8.0, r.h), theme::TEXT, if secret { &stars } else { value });
             return false;
         }
         let text = self.edit_text(r);
@@ -345,12 +408,8 @@ impl<'a> Ui<'a> {
 
     /// Starts typing in the text field `id` (drawn with `text_field`), its text selected.
     pub fn begin_typing(&mut self, id: Id, text: &str) {
-        self.start_editing(id, text.to_string());
-    }
-
-    fn start_editing(&mut self, id: Id, text: String) {
         let cursor = text.chars().count();
-        self.s.editing = Some(Editing { id, original: text.clone(), buffer: text, cursor, select_all: true });
+        self.s.editing = Some(Editing { id, original: text.into(), buffer: text.into(), cursor, select_all: true, secret: false });
     }
 
     /// Draws and updates the field being typed in and returns its text (the original again if
@@ -366,8 +425,9 @@ impl<'a> Ui<'a> {
             typed.push_str(pasted.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
         }
         //copy and cut take the whole text (fields select all of it when you click in)
-        let cut = self.modifier() && self.e.key_pressed(Key::X);
-        if self.modifier() && (self.e.key_pressed(Key::C) || cut) {
+        let secret = self.s.editing.as_ref().is_some_and(|e| e.secret);
+        let cut = self.modifier() && self.e.key_pressed(Key::X) && !secret;
+        if self.modifier() && (self.e.key_pressed(Key::C) || cut) && !secret {
             let buffer = self.s.editing.as_ref().map(|e| e.buffer.clone()).unwrap_or_default();
             self.e.set_clipboard_text(&buffer);
         }
@@ -416,6 +476,9 @@ impl<'a> Ui<'a> {
         }
         editing.buffer = chars.iter().collect();
         let (buffer, cursor, select_all) = (editing.buffer.clone(), editing.cursor, editing.select_all);
+        //what's drawn: stars for a password
+        let chars: Vec<char> = if secret { vec!['*'; chars.len()] } else { chars };
+        let shown: String = chars.iter().collect();
 
         self.round(r, theme::FIELD);
         self.round_outline(r, theme::ACCENT);
@@ -425,11 +488,11 @@ impl<'a> Ui<'a> {
         let shift = (cursor_x - inner.w + 4.0).max(0.0);
         self.clip(Some(r));
         let ty = r.y + (r.h - TEXT_SIZE * 1.15) / 2.0;
-        if select_all && !buffer.is_empty() {
-            let w = self.text_width(&buffer);
+        if select_all && !shown.is_empty() {
+            let w = self.text_width(&shown);
             self.rect(Rect::new(inner.x - shift, r.y + 3.0, w + 2.0, r.h - 6.0), theme::ACCENT_DIM);
         }
-        self.text(Vec2::new(inner.x - shift, ty), theme::TEXT, &buffer);
+        self.text(Vec2::new(inner.x - shift, ty), theme::TEXT, &shown);
         if (self.e.time() * 2.0).fract() < 0.6 {
             self.rect(Rect::new(inner.x + cursor_x - shift, r.y + 4.0, 1.0, r.h - 8.0), theme::TEXT);
         }
@@ -447,8 +510,7 @@ impl<'a> Ui<'a> {
 
     /// A number: drag sideways to change it, click to type one. Returns true when it changed.
     pub fn number(&mut self, id: Id, r: Rect, value: &mut f32, speed: f32, label: Option<(&str, Vec4)>) -> bool {
-        let editing = self.s.editing.as_ref().is_some_and(|e| e.id == id);
-        if editing {
+        if self.is_editing(id) {
             let text = self.edit_text(r);
             if let Some(v) = eval(&text) {
                 if v != *value {
@@ -466,14 +528,17 @@ impl<'a> Ui<'a> {
             changed = dx != 0.0;
         }
         if clicked {
-            self.start_editing(id, format_number(*value));
+            self.begin_typing(id, &format_number(*value));
         }
         let hot = self.hover(r) || self.s.active.is_some_and(|(a, _)| a == id);
         self.round(r, if hot { theme::BUTTON } else { theme::FIELD });
         let mut x = r.x + 4.0;
         if let Some((l, color)) = label {
             self.rect(Rect::new(r.x + 1.0, r.y + 4.0, 2.0, r.h - 8.0), color);
-            x += self.text(Vec2::new(x, r.y + (r.h - TEXT_SIZE * 1.15) / 2.0), theme::TEXT_DIM, l) + 4.0;
+            //(a narrow field has no room for the letter: the colour says which it is)
+            if r.w > 50.0 {
+                x += self.text(Vec2::new(x, r.y + (r.h - TEXT_SIZE * 1.15) / 2.0), theme::TEXT_DIM, l) + 4.0;
+            }
         }
         self.label(Rect::new(x, r.y, r.x + r.w - x, r.h), theme::TEXT, &format_number(*value));
         changed
@@ -532,7 +597,7 @@ impl<'a> Ui<'a> {
                 alpha: value.w,
                 has_alpha: alpha,
                 drag: 0,
-                hex: wrath_game_engine::color::to_hex(if alpha { *value } else { value.truncate().extend(1.0) }),
+                hex: mobius_game_engine::color::to_hex(if alpha { *value } else { value.truncate().extend(1.0) }),
                 result: None,
             });
         }
@@ -587,7 +652,7 @@ impl<'a> Ui<'a> {
         let color = hsv_to_rgb(p.hsv).extend(if p.has_alpha { p.alpha } else { 1.0 });
         if moved {
             p.result = Some(color);
-            p.hex = wrath_game_engine::color::to_hex(color);
+            p.hex = mobius_game_engine::color::to_hex(color);
         }
 
         self.e.ui_rounded_rect(Rect::new(r.x + 2.0, r.y + 4.0, r.w, r.h), 8.0, Vec4::new(0.0, 0.0, 0.0, 0.35));
@@ -619,7 +684,7 @@ impl<'a> Ui<'a> {
         let mut hex = p.hex.clone();
         let blocked = std::mem::replace(&mut self.blocked, false);
         if self.text_field(id(("picker-hex", p.id)), field, &mut hex) {
-            if let Some(c) = wrath_game_engine::color::hex(&hex) {
+            if let Some(c) = mobius_game_engine::color::hex(&hex) {
                 p.hsv = rgb_to_hsv(c.truncate());
                 p.alpha = c.w;
                 p.result = Some(if p.has_alpha { c } else { c.truncate().extend(1.0) });
@@ -627,7 +692,7 @@ impl<'a> Ui<'a> {
             p.hex = hex;
         }
         self.blocked = blocked;
-        let [cr, cg, cb, _] = wrath_game_engine::color::to_rgba8(color);
+        let [cr, cg, cb, _] = mobius_game_engine::color::to_rgba8(color);
         self.label(Rect::new(hex_field.x, hex_field.y + hex_field.h + 2.0, hex_field.w, ROW), theme::TEXT_DIM, &format!("rgb({cr}, {cg}, {cb})"));
         if self.e.key_pressed(Key::ESCAPE) && !self.s.typing() {
             return;
@@ -637,19 +702,14 @@ impl<'a> Ui<'a> {
 
     /// A button that opens a list; Some(index) on the frame an option is picked.
     pub fn dropdown(&mut self, id: Id, r: Rect, current: &str, options: &[String]) -> Option<usize> {
-        if let Some((pid, index)) = self.s.popup_result {
-            if pid == id {
-                self.s.popup_result = None;
-                return Some(index);
-            }
-        }
+        let picked = self.menu_result(id);
         let open = self.s.popup.as_ref().is_some_and(|p| p.id == id);
         if self.button_colored(id, r, "", Some(if open { theme::BUTTON_HOVER } else { theme::FIELD })) {
             self.open_menu(id, r, options.to_vec(), r.w);
         }
         self.label(Rect::new(r.x + 4.0, r.y, r.w - 20.0, r.h), theme::TEXT, current);
         self.label(Rect::new(r.x + r.w - 14.0, r.y, 12.0, r.h), theme::TEXT_DIM, "v");
-        None
+        picked
     }
 
     /// Opens a list of choices under `anchor`; the pick comes back from `menu_result(id)`.
@@ -659,13 +719,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn menu_result(&mut self, id: Id) -> Option<usize> {
-        match self.s.popup_result {
-            Some((pid, index)) if pid == id => {
-                self.s.popup_result = None;
-                Some(index)
-            }
-            _ => None,
-        }
+        self.s.popup_result.take_if(|(menu, _)| *menu == id).map(|(_, index)| index)
     }
 
     /// A vertical scroll area: returns how far it's scrolled. Draw the content shifted up by

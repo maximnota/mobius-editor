@@ -1,10 +1,12 @@
 //! A Roblox place's images (decals and textures) as PNGs in the project, so the imported game
 //! has them without Roblox. Uploaded images ("rbxassetid://123") are downloaded with Roblox's
 //! Open Cloud asset delivery API, which needs an API key of the user's (the ROBLOX_API_KEY
-//! environment variable, or ~/.wrath/roblox-api-key); built-in ones ("rbxasset://textures/...")
+//! environment variable, or ~/.mobius/roblox-api-key); built-in ones ("rbxasset://textures/...")
 //! are read from Roblox Studio's install, if it's on this computer.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use crate::looks::{asset_id, obj_size};
 use std::time::Duration;
 
 const ASSETS_DIR: &str = "Roblox/Assets";
@@ -24,7 +26,10 @@ pub struct Assets<'a> {
     /// Images not asked for, after the key was refused.
     pub skipped: usize,
     pub meshes: usize,
+    /// Unions' MeshData, by what their files are called.
+    unions: HashMap<String, Result<Vec<u8>, String>>,
     pub sounds: usize,
+    pub animations: usize,
     /// Told what's being downloaded, for the import's progress bar.
     pub progress: Option<std::sync::Arc<crate::roblox::Progress>>,
     /// Fetching for `image_if_any`: give up early on anything that isn't an image.
@@ -72,13 +77,31 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
 
 /// Where the API key is kept: in the user's home, never in a project (projects get shared).
 pub fn key_file() -> PathBuf {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    home.join(".wrath").join("roblox-api-key")
+    crate::project::mobius_folder().join("roblox-api-key")
+}
+
+/// The shape a union (or the asset it names) carries, if it does.
+pub fn union_data(instance: &rbx_dom_weak::Instance) -> Option<Vec<u8>> {
+    use rbx_dom_weak::types::Variant;
+    ["MeshData2", "MeshData"].iter().find_map(|wanted| {
+        let (_, value) = instance.properties.iter().find(|(name, _)| name.as_str() == *wanted)?;
+        let bytes: &[u8] = match value {
+            Variant::SharedString(s) => s.data(),
+            Variant::BinaryString(s) => s.as_ref(),
+            _ => return None,
+        };
+        (!bytes.is_empty()).then(|| bytes.to_vec())
+    })
 }
 
 impl<'a> Assets<'a> {
     pub fn new(project: &'a Path) -> Self {
-        Self { project, key: api_key(), done: HashMap::new(), agent: None, downloaded: 0, need_key: 0, failed: Vec::new(), refused: None, skipped: 0, meshes: 0, sounds: 0, progress: None, probe: false }
+        Self { project, key: api_key(), done: HashMap::new(), agent: None, downloaded: 0, animations: 0, need_key: 0, failed: Vec::new(), refused: None, skipped: 0, meshes: 0, unions: HashMap::new(), sounds: 0, progress: None, probe: false }
+    }
+
+    /// Whether there's a Roblox API key to download with.
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
     }
 
     /// The project path of the PNG for a content id ("rbxassetid://123", an asset URL, or
@@ -115,13 +138,65 @@ impl<'a> Assets<'a> {
         result.ok()
     }
 
+    /// An animation, as our own (see `animation::Clip`) in the project.
+    pub fn animation(&mut self, content: &str) {
+        let key = format!("animation {content}");
+        if self.done.contains_key(&key) {
+            return;
+        }
+        let result = self.fetch_animation(content);
+        if let Err(e) = &result && !e.is_empty() {
+            self.failed.push(format!("{content}: {e}"));
+        }
+        self.done.insert(key, result);
+    }
+
+    fn fetch_animation(&mut self, content: &str) -> Result<String, String> {
+        let id = asset_id(content).ok_or("not a Roblox asset id")?;
+        let name = format!("Roblox/Animations/{id}.json");
+        if self.project.join(&name).exists() {
+            return Ok(name);
+        }
+        self.may_download()?;
+        let bytes = self.download(id)?;
+        self.keep_animation(id, &bytes)
+    }
+
+    fn keep_animation(&mut self, id: u64, bytes: &[u8]) -> Result<String, String> {
+        let clip = crate::roblox::clip_of(bytes)?;
+        let name = format!("Roblox/Animations/{id}.json");
+        self.write(&name, &serde_json::to_vec(&clip).map_err(|e| e.to_string())?)?;
+        self.animations += 1;
+        Ok(name)
+    }
+
+    /// A model on Roblox's website, as a model file: as it is there now, or else as it
+    /// was the last time (its maker may change it, or take it away).
+    pub fn model(&mut self, id: u64) -> Option<Vec<u8>> {
+        let name = format!("Roblox/Models/{id}.rbxm");
+        let kept = std::fs::read(self.project.join(&name)).ok();
+        if kept.is_some() && (self.key.is_none() || self.refused.is_some()) {
+            return kept;
+        }
+        match self.may_download().and_then(|_| self.download(id)).and_then(|bytes| self.write(&name, &bytes).map(|_| bytes)) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                if kept.is_none() && !e.is_empty() {
+                    self.failed.push(format!("model {id}: {e}"));
+                }
+                kept
+            }
+        }
+    }
+
     /// A mesh, as an .obj in the project scaled to a 1 x 1 x 1 box, and the mesh's real size.
-    pub fn mesh(&mut self, content: &str) -> Option<(String, glam::Vec3)> {
+    /// `bends`: there are Bones for it, so how it bends is wanted too.
+    pub fn mesh(&mut self, content: &str, bends: bool) -> Option<(String, glam::Vec3)> {
         let key = format!("mesh {content}");
         if let Some(done) = self.done.get(&key) {
             return done.as_ref().ok().and_then(|p| Some((p.clone(), obj_size(&self.project.join(p))?)));
         }
-        let result = self.fetch_mesh(content);
+        let result = self.fetch_mesh(content, bends);
         if let Err(e) = &result {
             if !e.is_empty() {
                 self.failed.push(format!("{content}: {e}"));
@@ -131,19 +206,85 @@ impl<'a> Assets<'a> {
         result.ok()
     }
 
-    fn fetch_mesh(&mut self, content: &str) -> Result<(String, glam::Vec3), String> {
+    fn fetch_mesh(&mut self, content: &str, bends: bool) -> Result<(String, glam::Vec3), String> {
         let id = asset_id(content).ok_or("not a Roblox asset id")?;
         let name = format!("Roblox/Meshes/{id}.obj");
-        if let Some(size) = obj_size(&self.project.join(&name)) {
+        let skin = self.project.join(crate::bending::skin_path(&name));
+        //(one that bends, kept by an older version: how it does is still to be had)
+        let had = obj_size(&self.project.join(&name));
+        let lacks = bends && !skin.exists();
+        //(flat meshes saved by older versions have their rounding blown up: fetched again if they can be)
+        if let Some(size) = had.filter(|s| s.min_element() >= crate::roblox_mesh::THINNEST && !lacks || self.key.is_none() || self.refused.is_some()) {
             return Ok((name, size));
         }
         self.may_download()?;
-        let bytes = self.download(id)?;
+        let bytes = match (self.download(id), had) {
+            (Ok(bytes), _) => bytes,
+            (Err(_), Some(size)) => return Ok((name, size)),
+            (Err(e), None) => return Err(e),
+        };
         let mesh = crate::roblox_mesh::parse(&bytes)?;
         let (obj, size) = mesh.to_unit_obj();
         self.write(&name, obj.as_bytes())?;
+        if let Some(skin) = mesh.skin() {
+            self.write(&crate::bending::skin_path(&name), &rmp_serde::to_vec(&skin).map_err(|e| e.to_string())?)?;
+        }
         self.meshes += 1;
         Ok((name, size))
+    }
+
+    /// A union's shape, as an .obj like `mesh`'s: from `data` (its MeshData, when the place has it)
+    /// or the asset `content` names. Also its one colour; with more than one, the .obj has them.
+    /// `plain`: its own colours don't show, so leave them out.
+    pub fn union(&mut self, content: Option<&str>, data: Option<&[u8]>, plain: bool) -> Option<(String, Option<[u8; 3]>)> {
+        let key = match data {
+            Some(data) => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hash = DefaultHasher::new();
+                data.hash(&mut hash);
+                format!("union-{:016x}", hash.finish())
+            }
+            None => format!("union-{}", asset_id(content?)?),
+        };
+        let bytes = match (self.unions.get(&key), data) {
+            (Some(known), _) => known.clone(),
+            (None, Some(data)) => Ok(data.to_vec()),
+            (None, None) => self.fetch_union(content?, &key),
+        };
+        let made = bytes.clone().and_then(|bytes| {
+            let union = crate::roblox_mesh::parse_union(&bytes)?;
+            let color = union.color();
+            let colorful = color.is_none() && !plain;
+            let name = format!("Roblox/Meshes/{key}{}.obj", if colorful { "-colours" } else { "" });
+            if !self.project.join(&name).exists() {
+                let (obj, _) = if colorful { union.to_unit_obj() } else { union.mesh.to_unit_obj() };
+                self.write(&name, obj.as_bytes())?;
+                self.meshes += 1;
+            }
+            Ok((name, color))
+        });
+        if let (Err(e), false) = (&made, self.unions.contains_key(&key)) {
+            if !e.is_empty() {
+                self.failed.push(format!("{}: {e}", content.unwrap_or("a union")));
+            }
+        }
+        self.unions.insert(key, bytes);
+        made.ok()
+    }
+
+    /// A union asset's MeshData, kept in the project for the next import.
+    fn fetch_union(&mut self, content: &str, key: &str) -> Result<Vec<u8>, String> {
+        let name = format!("Roblox/Meshes/{key}.csg");
+        if let Ok(bytes) = std::fs::read(self.project.join(&name)) {
+            return Ok(bytes);
+        }
+        self.may_download()?;
+        let file = self.download(asset_id(content).ok_or("not a Roblox asset id")?)?;
+        //(a little model file holding one PartOperationAsset)
+        let dom = rbx_binary::from_reader(&file[..]).map_err(|e| e.to_string())?;
+        let data = dom.descendants().find_map(union_data).ok_or("the union has no shape in it")?;
+        self.write(&name, &data)?;
+        Ok(data)
     }
 
     /// A sound, as the .ogg or .mp3 file Roblox has, in the project.
@@ -168,9 +309,7 @@ impl<'a> Assets<'a> {
             if self.project.join(&name).exists() {
                 return Ok(name);
             }
-            let file = studio_content().into_iter().map(|dir| dir.join(builtin)).find(|p| p.exists())
-                .ok_or("not found in a Roblox Studio install on this computer")?;
-            let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+            let bytes = builtin_file(builtin)?;
             self.write(&name, &bytes)?;
             return Ok(name);
         }
@@ -183,18 +322,7 @@ impl<'a> Assets<'a> {
         }
         self.may_download()?;
         let bytes = self.download(id)?;
-        if !is_sound(&bytes) {
-            return Err("isn't a sound Wrath can play".into());
-        }
-        let ext = if bytes.starts_with(b"OggS") {
-            "ogg"
-        } else if bytes.starts_with(b"RIFF") {
-            "wav"
-        } else if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
-            "mp3"
-        } else {
-            return Err("isn't a sound Wrath can play".into());
-        };
+        let ext = sound_kind(&bytes).ok_or("isn't a sound Mobius can play")?;
         let name = format!("Roblox/Sounds/{id}.{ext}");
         self.write(&name, &bytes)?;
         self.sounds += 1;
@@ -228,12 +356,10 @@ impl<'a> Assets<'a> {
             if self.project.join(&name).exists() {
                 return Ok(name);
             }
-            let file = studio_content().into_iter().map(|dir| dir.join(builtin)).find(|p| p.exists())
-                .ok_or("not found in a Roblox Studio install on this computer")?;
-            let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+            let bytes = builtin_file(builtin)?;
             if bytes.starts_with(b"DDS ") {
                 let (width, height, pixels) = crate::dds::decode(&bytes)?;
-                write_png(&self.project.join(&name), width, height, &pixels)?;
+                crate::roblox_materials::save_png(&self.project.join(&name), &pixels, width, height)?;
             } else {
                 self.save(&name, &bytes)?;
             }
@@ -259,6 +385,10 @@ impl<'a> Assets<'a> {
         let mut bytes = self.download(id)?;
         //a Decal asset is a little file naming its image: follow it once
         if !is_png(&bytes) && !is_jpeg(&bytes) {
+            //(scripts name their animations the same way as images)
+            if self.probe && self.keep_animation(id, &bytes).is_ok() {
+                return Err("an animation".into());
+            }
             let text = String::from_utf8_lossy(&bytes);
             let inner = text.find("<url>").and_then(|start| asset_id(&text[start + 5..]))
                 .or_else(|| text.find("rbxassetid://").and_then(|start| asset_id(&text[start..])))
@@ -328,7 +458,7 @@ impl<'a> Assets<'a> {
                 }
             }
             let text = String::from_utf8_lossy(&start[..start.len().min(64)]).to_lowercase();
-            if is_sound(&start) {
+            if sound_kind(&start).is_some() {
                 return Err(IS_SOUND.into());
             }
             if !(is_png(&start) || is_jpeg(&start) || text.contains("<roblox")) {
@@ -409,33 +539,50 @@ pub fn over_color(project: &Path, image: &str, color: glam::Vec3) -> Result<Stri
     Ok(name)
 }
 
-/// The real size a mesh .obj written by `mesh` records on its first line.
-fn obj_size(path: &Path) -> Option<glam::Vec3> {
-    use std::io::BufRead;
-    let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    std::io::BufReader::new(file).read_line(&mut line).ok()?;
-    let numbers: Vec<f32> = line.trim().strip_prefix("# from a Roblox mesh, size ")?.split(' ').filter_map(|n| n.parse().ok()).collect();
-    (numbers.len() == 3).then(|| glam::Vec3::new(numbers[0], numbers[1], numbers[2]))
+/// A picture with no see-through parts, in its own colours: a new PNG next to it, or the picture
+/// itself if it's solid already.
+pub fn solid(project: &Path, image: &str) -> Result<String, String> {
+    let name = format!("{}_solid.png", image.strip_suffix(".png").unwrap_or(image));
+    if !project.join(&name).exists() {
+        let bytes = std::fs::read(project.join(image)).map_err(|e| e.to_string())?;
+        let (w, h, mut pixels) = crate::roblox_materials::decode_rgba(&bytes)?;
+        if pixels.chunks_exact(4).all(|p| p[3] == 255) {
+            return Ok(image.to_string());
+        }
+        pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        crate::roblox_materials::save_png(&project.join(&name), &pixels, w, h)?;
+    }
+    Ok(name)
 }
 
-fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+/// A metalness picture with its values as the engine reads them: Roblox's are brightened like a
+/// photo's colours (sRGB), so half-grey asphalt is only a little metal. A new PNG next to it.
+pub fn metalness(project: &Path, image: &str) -> Result<String, String> {
+    let name = format!("{}_metal.png", image.strip_suffix(".png").unwrap_or(image));
+    if !project.join(&name).exists() {
+        let bytes = std::fs::read(project.join(image)).map_err(|e| e.to_string())?;
+        let (w, h, mut pixels) = crate::roblox_materials::decode_rgba(&bytes)?;
+        for p in pixels.chunks_exact_mut(4) {
+            let metal = ((p[0] as f32 / 255.0).powf(2.2) * 255.0).round() as u8;
+            p[..3].fill(metal);
+        }
+        crate::roblox_materials::save_png(&project.join(&name), &pixels, w, h)?;
     }
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(rgba).map_err(|e| e.to_string())
+    Ok(name)
 }
 
 /// What `fetch_image` says, probing, of a sound.
 const IS_SOUND: &str = "a sound";
 
-fn is_sound(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"OggS") || bytes.starts_with(b"ID3") || bytes.starts_with(b"RIFF") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
+/// What its file name should end in, if it's a sound.
+fn sound_kind(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [b'O', b'g', b'g', b'S', ..] => Some("ogg"),
+        [b'R', b'I', b'F', b'F', ..] => Some("wav"),
+        [b'I', b'D', b'3', ..] => Some("mp3"),
+        [0xFF, second, ..] if second & 0xE0 == 0xE0 => Some("mp3"),
+        _ => None,
+    }
 }
 
 fn is_png(bytes: &[u8]) -> bool {
@@ -446,42 +593,8 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8])
 }
 
-/// The number in "rbxassetid://123", "http://www.roblox.com/asset/?id=123" and the like.
-fn asset_id(content: &str) -> Option<u64> {
-    let content = content.trim();
-    let rest = if let Some(rest) = content.strip_prefix("rbxassetid://") {
-        rest
-    } else if let Some(at) = content.find("id=") {
-        &content[at + 3..]
-    } else {
-        content
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-/// Roblox Studio's built-in content folders on this computer.
-fn studio_content() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    for app in [PathBuf::from("/Applications/RobloxStudio.app"), home.join("Applications/RobloxStudio.app")] {
-        dirs.push(app.join("Contents/Resources/content"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        if let Ok(versions) = std::fs::read_dir(Path::new(&local).join("Roblox").join("Versions")) {
-            dirs.extend(versions.flatten().map(|v| v.path().join("content")));
-        }
-    }
-    dirs.into_iter().filter(|d| d.is_dir()).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn asset_ids() {
-        assert_eq!(super::asset_id("rbxassetid://123"), Some(123));
-        assert_eq!(super::asset_id("http://www.roblox.com/asset/?id=456"), Some(456));
-        assert_eq!(super::asset_id("https://www.roblox.com/asset/?id=789&x=1"), Some(789));
-        assert_eq!(super::asset_id("rbxasset://textures/a.png"), None);
-    }
+/// A file that comes with Roblox Studio (what rbxasset:// names), if Studio is on this computer.
+fn builtin_file(name: &str) -> Result<Vec<u8>, String> {
+    let file = crate::roblox_fonts::studio_content().into_iter().map(|dir| dir.join(name)).find(|p| p.exists());
+    std::fs::read(file.ok_or("not found in a Roblox Studio install on this computer")?).map_err(|e| e.to_string())
 }

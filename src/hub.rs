@@ -1,11 +1,14 @@
-//! The start screen: make a new project from a 2D or 3D template, or open one.
+//! The start screen: make a new project from a 2D or 3D template, or open one; and, on the
+//! Online tab, sign in to a hub and play its games (see `account`).
 
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use glam::Vec2;
-use wrath_game_engine::Rect;
+use mobius_game_engine::Rect;
 
+use crate::account::Online;
+use crate::files::free_name;
 use crate::project;
 use crate::scene::Mode;
 use crate::ui::{id, theme, Ui, ROW};
@@ -23,18 +26,15 @@ pub struct Hub {
     recent: Vec<(PathBuf, String, Mode)>,
     pub error: Option<String>,
     picking: Option<(Receiver<Option<PathBuf>>, Picking)>,
+    /// The Online tab is showing (not the projects).
+    pub online_tab: bool,
 }
 
 impl Hub {
     pub fn new() -> Self {
         let location = project::default_location();
-        let mut name = "My Game".to_string();
-        let mut n = 2;
-        while location.join(&name).exists() {
-            name = format!("My Game {n}");
-            n += 1;
-        }
-        Self { name, mode: Mode::ThreeD, location: location.to_string_lossy().into_owned(), recent: Self::list(), error: None, picking: None }
+        let name = free_name(&location, |n| if n < 2 { "My Game".into() } else { format!("My Game {n}") });
+        Self { name, mode: Mode::ThreeD, location: location.to_string_lossy().into_owned(), recent: Self::list(), error: None, picking: None, online_tab: false }
     }
 
     fn list() -> Vec<(PathBuf, String, Mode)> {
@@ -48,7 +48,8 @@ impl Hub {
     }
 
     /// Draws the screen; gives back a project to open when one is chosen or made.
-    pub fn draw(&mut self, ui: &mut Ui, r: Rect) -> Option<PathBuf> {
+    pub fn draw(&mut self, ui: &mut Ui, r: Rect, online: &mut Online) -> Option<PathBuf> {
+        online.poll();
         let mut open = None;
         if let Some((receiver, what)) = &self.picking {
             if let Ok(answer) = receiver.try_recv() {
@@ -56,7 +57,7 @@ impl Hub {
                     match what {
                         Picking::Location => self.location = path.to_string_lossy().into_owned(),
                         Picking::Open if project::is_project(&path) => open = Some(path),
-                        Picking::Open => self.error = Some(format!("{} isn't a Wrath project (it has no project.json or scenes folder)", path.display())),
+                        Picking::Open => self.error = Some(format!("{} isn't a Mobius project (it has no project.json or scenes folder)", path.display())),
                     }
                 }
                 self.picking = None;
@@ -67,9 +68,18 @@ impl Hub {
         let width = r.w.min(1000.0);
         let x = r.x + (r.w - width) / 2.0;
         let mut y = r.y + (r.h * 0.12).min(110.0);
-        ui.e.ui_text(ui.font, Vec2::new(x, y), 34.0, theme::TEXT, "Wrath");
+        ui.e.ui_text(ui.font, Vec2::new(x, y), 34.0, theme::TEXT, "Mobius");
+        let tab = |i: f32| Rect::new(x + width - (2.0 - i) * 104.0, y + 6.0, 100.0, ROW + 6.0);
+        if ui.toggle(id("hub-tab-projects"), tab(0.0), "Projects", !self.online_tab) {
+            self.online_tab = false;
+        }
+        if ui.toggle(id("hub-tab-online"), tab(1.0), "Online", self.online_tab) {
+            self.online_tab = true;
+        }
+        ui.tooltip(tab(1.0), "Your account on a hub, and the games published there");
         y += 46.0;
-        ui.text(Vec2::new(x, y), theme::TEXT_DIM, "Make a new game, or open one you've made.");
+        let about = if self.online_tab { "Sign in to your hub, and play the games published there." } else { "Make a new game, or open one you've made." };
+        ui.text(Vec2::new(x, y), theme::TEXT_DIM, about);
         y += 34.0;
         if let Some(error) = &self.error {
             ui.rect(Rect::new(x, y, width, ROW + 8.0), theme::RED.with_w(0.25));
@@ -80,6 +90,22 @@ impl Hub {
         let gap = 24.0;
         let col = (width - gap) / 2.0;
         let card_h = (r.h - y - 40.0).max(300.0);
+
+        if self.online_tab {
+            // ---- account ----
+            let left = (width * 0.38).min(360.0);
+            let card = Rect::new(x, y, left, card_h);
+            ui.rect(card, theme::PANEL);
+            let (cx, cw) = (card.x + 16.0, card.w - 32.0);
+            ui.label(Rect::new(cx, card.y + 14.0, cw, ROW), theme::TEXT, "Account");
+            let after = online.account(ui, cx, card.y + 14.0 + ROW + 14.0, cw);
+            online.status_line(ui, cx, after, cw);
+            // ---- games ----
+            let card = Rect::new(x + left + gap, y, width - left - gap, card_h);
+            ui.rect(card, theme::PANEL);
+            online.games(ui, Rect::new(card.x + 16.0, card.y + 14.0, card.w - 32.0, card.h - 28.0));
+            return None;
+        }
 
         // ---- new project ----
         let card = Rect::new(x, y, col, card_h.min(330.0));
@@ -120,7 +146,7 @@ impl Hub {
         cy += ROW + 22.0;
 
         let create = Rect::new(cx, cy, cw, ROW + 12.0);
-        let enter = ui.e.key_pressed(wrath_game_engine::Key::RETURN) && !ui.s.typing();
+        let enter = ui.e.key_pressed(mobius_game_engine::Key::RETURN) && !ui.s.typing();
         if ui.button_colored(id("hub-create"), create, "Create Project", Some(theme::ACCENT)) || enter {
             match project::create(&PathBuf::from(self.location.trim()), &self.name, self.mode) {
                 Ok(path) => open = Some(path),
@@ -137,7 +163,7 @@ impl Hub {
         ui.label(Rect::new(cx, cy, cw, ROW), theme::TEXT, "Open Project");
         let b = Rect::new(card.x + card.w - 16.0 - 130.0, cy - 2.0, 130.0, ROW + 4.0);
         if ui.button(id("hub-open"), b, "Open Folder...") && self.picking.is_none() {
-            self.picking = Some((project::pick_folder("Open a Wrath project"), Picking::Open));
+            self.picking = Some((project::pick_folder("Open a Mobius project"), Picking::Open));
         }
         cy += ROW + 14.0;
         if self.recent.is_empty() {

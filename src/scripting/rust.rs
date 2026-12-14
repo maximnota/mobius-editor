@@ -1,19 +1,22 @@
 //! Rust scripts. On Play, every .rs script in the scene is compiled (with cargo) into one small
-//! library in `<project>/.wrath/rust_scripts`, which the editor loads. Scripts reach the scene
+//! library in `<project>/.mobius/rust_scripts`, which the editor loads. Scripts reach the scene
 //! through a table of functions (`Api`), so the library needs no dependencies and builds fast.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
 use glam::Vec4;
 use libloading::Library;
+use mlua::{MultiValue, Value};
 
-use super::{Field, Level};
+use super::{bridge, Field, Language, Level};
 use crate::scene::EntityId;
 
-/// Must match `templates/wrath_api.rs`.
+/// Must match `templates/mobius_api.rs`.
 #[repr(C)]
 pub struct Api {
     ctx: *mut std::ffi::c_void,
@@ -37,6 +40,206 @@ pub struct Api {
     save_number: extern "C" fn(*const u8, usize, f64) -> bool,
     load: extern "C" fn(*const u8, usize, *mut u8, usize) -> usize,
     mouse_world: extern "C" fn(*mut f32),
+    roblox: extern "C" fn(u32, *const Raw, usize, *mut std::ffi::c_void, Sink),
+    release: extern "C" fn(u64),
+}
+
+/// A value of Roblox's API on its way to or from a script.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Raw {
+    kind: u32,
+    /// The object's or kept value's number, or the function the script gave.
+    id: u64,
+    number: f64,
+    text: *const u8,
+    length: usize,
+}
+
+const NIL: u32 = 0;
+const BOOL: u32 = 1;
+const NUMBER: u32 = 2;
+const TEXT: u32 = 3;
+const KEPT: u32 = 4;
+const OBJECT: u32 = 5;
+const LIST: u32 = 6;
+const FUNCTION: u32 = 7;
+const ERROR: u32 = 8;
+
+/// Takes a result while it's still there to be read.
+type Sink = extern "C" fn(*mut std::ffi::c_void, *const Raw);
+/// Calls a function a script gave: which one, its arguments, and where the result goes.
+type Invoke = unsafe extern "C" fn(*const Api, u64, *const Raw, usize, *mut std::ffi::c_void, Sink);
+
+thread_local! {
+    /// Luau values the scripts hold, by number.
+    static KEPT_VALUES: RefCell<(u64, HashMap<u64, Value>)> = RefCell::default();
+}
+
+fn keep(value: Value) -> u64 {
+    KEPT_VALUES.with(|k| {
+        let (last, values) = &mut *k.borrow_mut();
+        *last += 1;
+        values.insert(*last, value);
+        *last
+    })
+}
+
+extern "C" fn api_release(id: u64) {
+    if !cfg!(feature = "roblox") {
+        return;
+    }
+    //(dropped once the borrow is over: it may run Luau's collector)
+    let _value = KEPT_VALUES.with(|k| k.borrow_mut().1.remove(&id));
+}
+
+#[derive(Default)]
+struct Held {
+    text: Vec<mlua::LuaString>,
+    lists: Vec<Vec<Raw>>,
+}
+
+impl Raw {
+    fn new(kind: u32) -> Raw {
+        Raw { kind, id: 0, number: 0.0, text: std::ptr::null(), length: 0 }
+    }
+
+    /// `value` as scripts read it. What its text and items are in goes to `held`, and has to
+    /// last as long as it's used.
+    fn of(value: Value, held: &mut Held) -> Raw {
+        let text = |kind, bytes: &[u8]| Raw { text: bytes.as_ptr(), length: bytes.len(), ..Raw::new(kind) };
+        match value {
+            Value::Nil => Raw::new(NIL),
+            Value::Boolean(b) => Raw { number: b as u8 as f64, ..Raw::new(BOOL) },
+            Value::Integer(i) => Raw { number: i as f64, ..Raw::new(NUMBER) },
+            Value::Number(number) => Raw { number, ..Raw::new(NUMBER) },
+            Value::String(s) => {
+                let raw = text(TEXT, &s.as_bytes());
+                held.text.push(s);
+                raw
+            }
+            other => match bridge::list(&other) {
+                Some(items) => {
+                    let raws = Raw::all(items, held);
+                    let raw = Raw { text: raws.as_ptr().cast(), length: raws.len(), ..Raw::new(LIST) };
+                    held.lists.push(raws);
+                    raw
+                }
+                None => Raw { id: keep(other), ..Raw::new(KEPT) },
+            },
+        }
+    }
+
+    fn all(values: Vec<Value>, held: &mut Held) -> Vec<Raw> {
+        values.into_iter().map(|v| Raw::of(v, held)).collect()
+    }
+
+    /// Safety: text and lists point to what the script is keeping alive for this call.
+    unsafe fn read(&self) -> Result<Value, String> {
+        Ok(match self.kind {
+            BOOL => Value::Boolean(self.number != 0.0),
+            NUMBER => Value::Number(self.number),
+            TEXT => Value::String(bridge::lua()?.create_string(unsafe { text(self.text, self.length) }).map_err(|e| e.to_string())?),
+            KEPT => KEPT_VALUES.with(|k| k.borrow().1.get(&self.id).cloned()).ok_or("That value is from a game that has ended")?,
+            OBJECT => bridge::instance(self.id)?,
+            LIST => {
+                let items = unsafe { Raw::read_all(self.text.cast(), self.length) }?;
+                Value::Table(bridge::lua()?.create_sequence_from(items).map_err(|e| e.to_string())?)
+            }
+            FUNCTION => {
+                let (id, me) = (self.id, RUNNING.get());
+                let function = bridge::lua()?.create_function(move |_, args: MultiValue| invoke(id, me, args).map_err(mlua::Error::runtime));
+                Value::Function(function.map_err(|e| e.to_string())?)
+            }
+            _ => Value::Nil,
+        })
+    }
+
+    unsafe fn read_all(first: *const Raw, count: usize) -> Result<Vec<Value>, String> {
+        let raws = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(first, count) } };
+        raws.iter().map(|r| unsafe { r.read() }).collect()
+    }
+}
+
+thread_local! {
+    /// The object whose script is running, and the library's way of calling scripts' functions.
+    static RUNNING: Cell<EntityId> = const { Cell::new(0) };
+    static INVOKE: Cell<Option<Invoke>> = const { Cell::new(None) };
+}
+
+/// Luau calls a function a script gave it (an event happened, a task's time came...).
+fn invoke(function: u64, me: EntityId, args: MultiValue) -> Result<Value, String> {
+    let Some(invoke) = INVOKE.get() else { return Ok(Value::Nil) };
+    extern "C" fn take(result: *mut std::ffi::c_void, raw: *const Raw) {
+        // Safety: `result` is the one below, and `raw` is the script's for this call.
+        unsafe { *result.cast::<Result<Value, String>>() = (*raw).read() };
+    }
+    let mut result: Result<Value, String> = Ok(Value::Nil);
+    let mut held = Held::default();
+    let args = Raw::all(args.into_iter().collect(), &mut held);
+    // Safety: the library is still open while its game runs.
+    unsafe { invoke(&Api::new(me, 0.0), function, args.as_ptr(), args.len(), (&raw mut result).cast(), take) };
+    result
+}
+
+const GLOBAL: u32 = 0;
+const GET: u32 = 1;
+const SET: u32 = 2;
+const CALL: u32 = 3;
+
+/// Everything scripts do with Roblox's API: `what` to do with `values`.
+extern "C" fn api_roblox(what: u32, values: *const Raw, count: usize, result: *mut std::ffi::c_void, sink: Sink) {
+    if !cfg!(feature = "roblox") {
+        let error = "this build of the game has no Roblox API";
+        return sink(result, &Raw { text: error.as_ptr(), length: error.len(), ..Raw::new(ERROR) });
+    }
+    let run = || -> Result<Value, String> {
+        // Safety: the script passes its own live array.
+        let mut values = unsafe { Raw::read_all(values, count) }?.into_iter();
+        let mut next = || values.next().unwrap_or(Value::Nil);
+        match what {
+            GLOBAL => bridge::global(&bridge::text(&next())),
+            GET => bridge::get(&next(), next()),
+            SET => bridge::set(&next(), next(), next()).map(|_| Value::Nil),
+            CALL => bridge::call(&next(), values.collect()),
+            op => bridge::operate(["+", "-", "*", "/"][op as usize % 4], next(), next()),
+        }
+    };
+    let mut held = Held::default();
+    match run() {
+        Ok(value) => sink(result, &Raw::of(value, &mut held)),
+        Err(e) => sink(result, &Raw { text: e.as_ptr(), length: e.len(), ..Raw::new(ERROR) }),
+    }
+}
+
+impl Api {
+    fn new(me: EntityId, dt: f32) -> Api {
+        Api {
+            ctx: std::ptr::null_mut(),
+            me,
+            dt,
+            time: super::time(),
+            get: api_get,
+            set: api_set,
+            find: api_find,
+            name: api_name,
+            key: api_key,
+            mouse: api_mouse,
+            mouse_position: api_mouse_position,
+            log: api_log,
+            spawn: api_spawn,
+            instantiate: api_instantiate,
+            destroy: api_destroy,
+            overlaps: api_overlaps,
+            play_sound: api_play_sound,
+            save_text: api_save_text,
+            save_number: api_save_number,
+            load: api_load,
+            mouse_world: api_mouse_world,
+            roblox: api_roblox,
+            release: api_release,
+        }
+    }
 }
 
 /// Safety for all of these: the script library passes pointers to its own live buffers.
@@ -166,33 +369,47 @@ extern "C" fn api_load(key: *const u8, len: usize, out: *mut u8, capacity: usize
 
 type ScriptFn = unsafe extern "C" fn(*const Api) -> bool;
 
-pub struct RustScripts {
-    /// Function pointers from `library`; it must outlive them, so it's dropped last.
+/// The scripts' library. (Shared: a Roblox place's server and client both run scripts from it.)
+struct Compiled {
+    /// Each script's start and update. They're in `library`, which is dropped last.
     scripts: HashMap<String, (Option<ScriptFn>, Option<ScriptFn>)>,
-    instances: Vec<String>,
     _library: Library,
+}
+
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        INVOKE.set(None);
+        KEPT_VALUES.take();
+    }
+}
+
+#[derive(Clone)]
+pub struct RustScripts {
+    compiled: Rc<Compiled>,
+    instances: Vec<String>,
 }
 
 impl RustScripts {
     pub fn open(path: &Path, scripts: &[String]) -> Result<Self, String> {
-        // Safety: the library was just built from the generated crate, whose exports match ScriptFn.
+        // Safety: the library was just built from the generated crate, whose exports match these types.
         let library = unsafe { Library::new(path) }.map_err(|e| format!("Couldn't load the Rust scripts: {e}"))?;
         let mut table = HashMap::new();
         unsafe {
-            if let Ok(init) = library.get::<unsafe extern "C" fn()>(b"wrath_init") {
+            if let Ok(init) = library.get::<unsafe extern "C" fn()>(b"mobius_init") {
                 init();
             }
+            INVOKE.set(library.get::<Invoke>(b"mobius_invoke").ok().map(|f| *f));
             for (i, script) in scripts.iter().enumerate() {
-                let start = library.get::<ScriptFn>(format!("wrath_start_{i}").as_bytes()).ok().map(|s| *s);
-                let update = library.get::<ScriptFn>(format!("wrath_update_{i}").as_bytes()).ok().map(|s| *s);
+                let start = library.get::<ScriptFn>(format!("mobius_start_{i}").as_bytes()).ok().map(|s| *s);
+                let update = library.get::<ScriptFn>(format!("mobius_update_{i}").as_bytes()).ok().map(|s| *s);
                 table.insert(script.clone(), (start, update));
             }
         }
-        Ok(Self { scripts: table, instances: Vec::new(), _library: library })
+        Ok(Self { compiled: Rc::new(Compiled { scripts: table, _library: library }), instances: Vec::new() })
     }
 
-    pub fn load(&mut self, script: &str, _entity: EntityId) -> Result<usize, String> {
-        if !self.scripts.contains_key(script) {
+    pub fn load(&mut self, script: &str) -> Result<usize, String> {
+        if !self.compiled.scripts.contains_key(script) {
             return Err(format!("{script} wasn't compiled (press Stop and Play again)"));
         }
         self.instances.push(script.to_string());
@@ -201,34 +418,26 @@ impl RustScripts {
 
     pub fn call(&mut self, handle: usize, entity: EntityId, dt: Option<f32>) -> Result<(), String> {
         let script = &self.instances[handle];
-        let (start, update) = self.scripts[script];
+        let (start, update) = self.compiled.scripts[script];
         let Some(f) = (if dt.is_some() { update } else { start }) else { return Ok(()) };
-        let api = Api {
-            ctx: std::ptr::null_mut(),
-            me: entity,
-            dt: dt.unwrap_or(0.0),
-            time: super::time(),
-            get: api_get,
-            set: api_set,
-            find: api_find,
-            name: api_name,
-            key: api_key,
-            mouse: api_mouse,
-            mouse_position: api_mouse_position,
-            log: api_log,
-            spawn: api_spawn,
-            instantiate: api_instantiate,
-            destroy: api_destroy,
-            overlaps: api_overlaps,
-            play_sound: api_play_sound,
-            save_text: api_save_text,
-            save_number: api_save_number,
-            load: api_load,
-            mouse_world: api_mouse_world,
-        };
+        RUNNING.set(entity);
         // Safety: `f` comes from the loaded library, which is still open.
-        if unsafe { f(&api) } { Ok(()) } else { Err(format!("{script} stopped after an error")) }
+        if unsafe { f(&Api::new(entity, dt.unwrap_or(0.0))) } { Ok(()) } else { Err(format!("{script} stopped after an error")) }
     }
+}
+
+/// What this system calls the compiled scripts.
+pub fn library_name() -> String {
+    format!("{}mobius_scripts{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
+}
+
+/// The Rust scripts a scene uses.
+pub fn used(scene: &crate::scene::Scene) -> Vec<String> {
+    let scripts = scene.entities.iter().filter_map(super::script_of);
+    let mut rust: Vec<String> = scripts.filter(|s| Language::of(s) == Some(Language::Rust)).map(String::from).collect();
+    rust.sort();
+    rust.dedup();
+    rust
 }
 
 /// Writes the crate that wraps the scripts and runs cargo on it, off the main thread.
@@ -242,25 +451,25 @@ pub fn build(project: &Path, scripts: Vec<String>) -> Receiver<Result<PathBuf, S
     receive
 }
 
-/// Writes the crate that wraps the scripts, in `.wrath/rust_scripts`; gives back its folder.
+/// Writes the crate that wraps the scripts, in `.mobius/rust_scripts`; gives back its folder.
 pub fn write_crate(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
-    let dir = project.join(".wrath").join("rust_scripts");
+    let dir = project.join(".mobius").join("rust_scripts");
     let src = dir.join("src");
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
     let write = |path: PathBuf, text: &str| std::fs::write(&path, text).map_err(|e| format!("Couldn't write {}: {e}", path.display()));
-    write(dir.join("Cargo.toml"), "[package]\nname = \"wrath_scripts\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\npath = \"src/lib.rs\"\n\n[profile.dev]\nopt-level = 1\n\n[workspace]\n")?;
-    write(src.join("wrath.rs"), include_str!("templates/wrath_api.rs"))?;
+    write(dir.join("Cargo.toml"), "[package]\nname = \"mobius_scripts\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\npath = \"src/lib.rs\"\n\n[profile.dev]\nopt-level = 1\n\n[workspace]\n")?;
+    write(src.join("mobius.rs"), include_str!("templates/mobius_api.rs"))?;
 
-    let mut lib = String::from("//! Generated by the Wrath editor from your Rust scripts; changes are overwritten.\n#![allow(unused)]\npub mod wrath;\n\n#[no_mangle]\npub extern \"C\" fn wrath_init() {\n    std::panic::set_hook(Box::new(|_| {}));\n}\n");
+    let mut lib = String::from("//! Generated by the Mobius editor from your Rust scripts; changes are overwritten.\n#![allow(unused)]\npub mod mobius;\npub use mobius as wrath; //(what it was called before)\n\n#[no_mangle]\npub extern \"C\" fn mobius_init() {\n    std::panic::set_hook(Box::new(|_| {}));\n}\npub use mobius::mobius_invoke;\n");
     for (i, script) in scripts.iter().enumerate() {
         let path = project.join(script);
         let source = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {script}: {e}"))?;
         //relative to src/, so the crate builds wherever the project is (Docker too)
         lib.push_str(&format!("\n#[path = {:?}]\nmod script_{i};\n", format!("../../../{script}")));
-        for (export, function) in [("start", "start"), ("update", "update")] {
+        for function in ["start", "update"] {
             if source.contains(&format!("fn {function}(")) {
                 lib.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn wrath_{export}_{i}(api: *const wrath::Api) -> bool {{\n    wrath::guard(api, |ctx| script_{i}::{function}(ctx))\n}}\n"
+                    "#[no_mangle]\npub extern \"C\" fn mobius_{function}_{i}(api: *const mobius::Api) -> bool {{\n    mobius::guard(api, |ctx| script_{i}::{function}(ctx)).is_some()\n}}\n"
                 ));
             }
         }
@@ -285,14 +494,8 @@ fn build_now(project: &Path, scripts: &[String]) -> Result<PathBuf, String> {
         return Err(format!("Rust scripts didn't compile:\n{}", errors.join("\n")));
     }
 
-    let name = if cfg!(target_os = "windows") {
-        "wrath_scripts.dll"
-    } else if cfg!(target_os = "macos") {
-        "libwrath_scripts.dylib"
-    } else {
-        "libwrath_scripts.so"
-    };
-    let built = dir.join("target").join("debug").join(name);
+    let name = library_name();
+    let built = dir.join("target").join("debug").join(&name);
     //load a fresh copy each time: the OS keeps handing back an already-loaded library by path
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let copy = dir.join("target").join(format!("loaded-{stamp}-{name}"));

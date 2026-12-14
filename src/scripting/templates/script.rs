@@ -1,6 +1,6 @@
 // The editor compiles every Rust script into one library when you press Play.
 // `ctx.me()` is the object this script is on; see the `Ctx` methods for the rest.
-use crate::wrath::*;
+use crate::mobius::*;
 
 const SPEED: f32 = 5.0;
 

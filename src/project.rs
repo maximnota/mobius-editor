@@ -1,12 +1,13 @@
 //! Projects: their settings file, making new ones from a template, the recent list, and asking
 //! the system for a folder.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use serde::{Deserialize, Serialize};
 
-use crate::editor::{load_scene, save_scene};
+use crate::scene::{load_scene, save_scene};
 use crate::scene::{Mode, Scene};
 
 pub const SETTINGS_FILE: &str = "project.json";
@@ -22,12 +23,61 @@ pub struct ProjectSettings {
     pub start_scene: String,
     /// Where Export Game put it last, and for which system.
     pub export_folder: String,
-    pub export_platform: Option<crate::export::Platform>,
+    pub export_platform: Option<String>,
+    /// Roblox's numbers for the places its scripts send players to, and each one's scene here
+    /// ("123456": "Roblox/Lobby/Lobby.wscene").
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, String>,
+    /// How many can play on one server of it.
+    pub max_players: usize,
+    /// Players who move faster than they can walk (and aren't riding, or moved by the server) are
+    /// put back. Off unless asked for: some games' own scripts move players that fast.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_movement: bool,
+    /// The sites its scripts may ask things of (HttpService), such as "api.example.com".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web: Vec<String>,
+    /// Roblox's groups, as the game's scripts ask about them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    /// Where it's published (Publish Online sets it): exported copies join that hub's room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<OnlineGame>,
+}
+
+/// Who's in a Roblox group and their ranks: "Ana 255, Ben 100"; and what ranks are called:
+/// "Admin 100".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    pub number: String,
+    pub name: String,
+    pub members: String,
+    pub roles: String,
+}
+
+/// A published game's hub and id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OnlineGame {
+    pub hub: String,
+    pub id: String,
 }
 
 impl Default for ProjectSettings {
     fn default() -> Self {
-        Self { name: "My Game".into(), mode: Mode::ThreeD, start_scene: "scenes/main.wscene".into(), export_folder: String::new(), export_platform: None }
+        Self {
+            name: "My Game".into(),
+            mode: Mode::ThreeD,
+            start_scene: "scenes/main.wscene".into(),
+            export_folder: String::new(),
+            export_platform: None,
+            online: None,
+            places: BTreeMap::new(),
+            groups: Vec::new(),
+            max_players: 30,
+            check_movement: false,
+            web: Vec::new(),
+        }
     }
 }
 
@@ -45,7 +95,15 @@ impl ProjectSettings {
     }
 
     pub fn save(&self, project: &Path) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        //(where it's published is set by Publish Online, apart from the editor's copy of these:
+        //a save that doesn't know it keeps it)
+        let mut settings = self.clone();
+        if settings.online.is_none() {
+            settings.online = std::fs::read_to_string(project.join(SETTINGS_FILE)).ok()
+                .and_then(|t| serde_json::from_str::<ProjectSettings>(&t).ok())
+                .and_then(|s| s.online);
+        }
+        let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
         std::fs::write(project.join(SETTINGS_FILE), text).map_err(|e| format!("Couldn't save the project settings: {e}"))
     }
 }
@@ -60,11 +118,49 @@ pub fn is_project(path: &Path) -> bool {
 }
 
 pub fn default_location() -> PathBuf {
-    home().join("Documents").join("Wrath Projects")
+    renamed(&home().join("Documents"), "Mobius Projects", "Wrath Projects")
 }
 
-fn home() -> PathBuf {
+/// The user's own folder.
+pub fn home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where Mobius keeps what isn't in a project: saves, sign-ins, panel sizes...
+pub fn mobius_folder() -> PathBuf {
+    let (now, before) = (home().join(".mobius"), home().join(".wrath"));
+    if !now.exists() && before.is_dir() && std::fs::rename(&before, &now).is_ok() {
+        //(games exported when it was called Wrath still find what they saved)
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&now, &before);
+    }
+    now
+}
+
+/// A folder by its name, or by the one it had when Mobius was called Wrath if that's what's there.
+pub fn renamed(within: &Path, now: &str, before: &str) -> PathBuf {
+    let (now, before) = (within.join(now), within.join(before));
+    if !now.exists() && before.is_dir() { before } else { now }
+}
+
+/// Settings given as `WRATH_...`, from when Mobius was called that, count as `MOBIUS_...`. First
+/// thing in `main`, before there are other threads.
+pub fn old_settings() {
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str().and_then(|n| n.strip_prefix("WRATH_")).map(|n| format!("MOBIUS_{n}")) else { continue };
+        if std::env::var_os(&name).is_none() {
+            // SAFETY: nothing else is running yet
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+}
+
+/// Writes a file, making its folder if it isn't there.
+pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("Couldn't make {}: {e}", folder.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
 /// Makes a new project folder from the 2D or 3D template; gives back its path.
@@ -113,21 +209,23 @@ pub fn fill(path: &Path, name: &str, mode: Mode) -> Result<(), String> {
     ProjectSettings { name: name.to_string(), mode, ..Default::default() }.save(path)
 }
 
-// ---- recently opened projects, in ~/.wrath/recent.json ----
+// ---- recently opened projects, in ~/.mobius/recent.json ----
 
-fn recent_file() -> PathBuf {
-    home().join(".wrath").join("recent.json")
+fn read_recent() -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(mobius_folder().join("recent.json")).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn write_recent(list: &[PathBuf]) {
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        let _ = write_file(&mobius_folder().join("recent.json"), &text);
+    }
 }
 
 /// Projects opened before, newest first, then any others in the default folder.
 pub fn recent() -> Vec<PathBuf> {
-    let mut list: Vec<PathBuf> = std::fs::read_to_string(recent_file())
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<PathBuf>>(&t).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| is_project(p))
-        .collect();
+    let mut list = read_recent();
+    list.retain(|p| is_project(p));
     if let Ok(entries) = std::fs::read_dir(default_location()) {
         let mut others: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| is_project(p) && !list.contains(p)).collect();
         others.sort();
@@ -137,27 +235,17 @@ pub fn recent() -> Vec<PathBuf> {
 }
 
 pub fn remember(project: &Path) {
-    let mut list: Vec<PathBuf> = std::fs::read_to_string(recent_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let mut list = read_recent();
     list.retain(|p| p != project);
     list.insert(0, project.to_path_buf());
     list.truncate(12);
-    if let Some(dir) = recent_file().parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&list) {
-        let _ = std::fs::write(recent_file(), text);
-    }
+    write_recent(&list);
 }
 
 pub fn forget(project: &Path) {
-    let mut list: Vec<PathBuf> = std::fs::read_to_string(recent_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut list = read_recent();
     list.retain(|p| p != project);
-    if let Ok(text) = serde_json::to_string_pretty(&list) {
-        let _ = std::fs::write(recent_file(), text);
-    }
+    write_recent(&list);
 }
 
 /// Shows the system's "choose a folder" window without stopping the editor; the answer comes
