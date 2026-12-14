@@ -6,6 +6,12 @@ name = "mobius-hub"
 version = "0.1.0"
 edition = "2024"
 
+#(its code is tested in the editor)
+[[bin]]
+name = "mobius-hub"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 glam = { version = "0.34.3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
